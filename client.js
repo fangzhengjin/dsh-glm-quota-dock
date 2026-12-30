@@ -6,11 +6,14 @@
 // authenticates it) and shows the highest quota percentage, colored by
 // threshold; clicking it opens a detail panel with every limit, reset times,
 // and a manual refresh.
+// Also registers the plugin page's row configuration form (plugins.row.config),
+// which reads and writes the entry config through the Host's /api/glm-quota/config.
 window.__ModuleLoader__.load({
   id: 'dsh-glm-quota-dock',
   factory(require) {
     const React = require('react');
     const h = React.createElement;
+    const { SettingsForm, SettingsValueField, SettingsSecretField, SegmentedControl, Switch } = require('@deepseek-ai/dsh-client-ui-primitives');
 
     const NS = 'glm-quota-dock';
     const POLL_MS = 30_000;
@@ -85,6 +88,38 @@ window.__ModuleLoader__.load({
         pageStaleTitle: 'Host 半部已是新版本,刷新页面即可同步',
         alreadyLatest: '已是最新',
         updateRestart: '已更新,请重启 DSH',
+        cfgSiteLabel: 'API 站点',
+        cfgSiteCn: '国内站',
+        cfgSiteZai: '全球站',
+        cfgSiteCustom: '自定义',
+        cfgEndpoint: '站点地址',
+        cfgApiKeyRef: '凭据引用名',
+        cfgApiKeyRefHint: '与模型页写入的引用一致,留空时依次尝试 ZAI_CODING_CN_API_KEY、ZAI_API_KEY',
+        cfgSelfUpdate: '检查并一键更新到新版本',
+        cfgEditionLabel: '套餐类型',
+        cfgPersonal: '个人版',
+        cfgTeam: '团队版',
+        cfgPersonalHint: '个人版直接使用模型页配置的凭据引用,没有额外字段',
+        cfgOrgId: '组织 ID',
+        cfgProjId: '项目 ID',
+        cfgTeamHint: '团队版 Coding Plan 的组织 ID 与项目 ID,同时填写即启用团队模式',
+        cfgAdvanced: '高级',
+        cfgApiKey: '内联 API Key',
+        cfgApiKeyHint: '不推荐,优先用凭据引用。留空保持不变',
+        cfgApiKeySet: '已配置',
+        cfgApiKeyUnset: '未配置',
+        cfgApiKeyClear: '清除已保存的 Key',
+        cfgRegistry: '更新检查 registry',
+        cfgMinInterval: '最小请求间隔(秒)',
+        cfgMinIntervalHint: '留空用 60,低于 30 按 30 处理',
+        cfgInvalidUrl: '需为 http(s) 地址',
+        cfgInvalidInterval: '需为不小于 1 的数字',
+        cfgSave: '保存',
+        cfgSaving: '保存中…',
+        cfgSaveFailed: '保存失败',
+        cfgReadOnly: '当前 profile 不允许修改配置',
+        cfgUnavailable: '配置不可用',
+        cfgLoadFailed: '配置读取失败',
       },
       en: {
         tokensBase: 'Token quota',
@@ -129,8 +164,67 @@ window.__ModuleLoader__.load({
         pageStaleTitle: 'Host half is newer — refresh the page',
         alreadyLatest: 'Up to date',
         updateRestart: 'Updated — restart DSH',
+        cfgSiteLabel: 'API site',
+        cfgSiteCn: 'China (bigmodel.cn)',
+        cfgSiteZai: 'Global (z.ai)',
+        cfgSiteCustom: 'Custom',
+        cfgEndpoint: 'Site URL',
+        cfgApiKeyRef: 'Credential reference',
+        cfgApiKeyRefHint: 'Match the reference written on the Models page; empty tries ZAI_CODING_CN_API_KEY then ZAI_API_KEY',
+        cfgSelfUpdate: 'Check for and apply updates',
+        cfgEditionLabel: 'Plan type',
+        cfgPersonal: 'Personal',
+        cfgTeam: 'Team',
+        cfgPersonalHint: 'Personal plans use the credential reference from the Models page; nothing else to set',
+        cfgOrgId: 'Organization ID',
+        cfgProjId: 'Project ID',
+        cfgTeamHint: 'Organization and project IDs of a team Coding Plan; filling both enables team mode',
+        cfgAdvanced: 'Advanced',
+        cfgApiKey: 'Inline API key',
+        cfgApiKeyHint: 'Not recommended; prefer the credential reference. Leave blank to keep',
+        cfgApiKeySet: 'Configured',
+        cfgApiKeyUnset: 'Not set',
+        cfgApiKeyClear: 'Remove saved key',
+        cfgRegistry: 'Update-check registry',
+        cfgMinInterval: 'Minimum request interval (s)',
+        cfgMinIntervalHint: 'Empty uses 60; values under 30 are treated as 30',
+        cfgInvalidUrl: 'Must be an http(s) URL',
+        cfgInvalidInterval: 'Must be a number of at least 1',
+        cfgSave: 'Save',
+        cfgSaving: 'Saving…',
+        cfgSaveFailed: 'Save failed',
+        cfgReadOnly: 'Configuration is read-only in this profile',
+        cfgUnavailable: 'Configuration unavailable',
+        cfgLoadFailed: 'Failed to load configuration',
       },
     };
+
+    // 插件页「配置」入口的 slots key = `<package name>#<row id>`,两者必须与
+    // package.json / cordis.patch.yml 一致(浏览器包读不到这两个文件)。
+    const PACKAGE_NAME = 'dsh-glm-quota-dock';
+    const ROW_ID = 'glm-quota-dock';
+    const SITE_CN = 'https://open.bigmodel.cn';
+    const SITE_ZAI = 'https://api.z.ai';
+    const URL_RE = /^https?:\/\/\S+$/i;
+    // 表单维护的键(与 Host 的 CONFIG_KEYS 对齐,apiKey 单独处理)
+    const CONFIG_KEYS = ['endpoint', 'apiKeyRef', 'organizationId', 'projectId', 'registry', 'minIntervalSec', 'enableSelfUpdate'];
+
+    // 插件页「配置」表单的少量布局样式;控件自身样式由 primitives 提供
+    const CONFIG_CSS = [
+      ".glmq-cfg{display:flex;flex-direction:column;gap:14px}",
+      ".glmq-cfg-switch{display:flex;align-items:center;justify-content:space-between;gap:12px;color:var(--dsw-alias-label-primary);font-size:13px}",
+      ".glmq-cfg-hint{margin:-6px 0 0;font-size:12px;color:var(--dsw-alias-label-secondary)}",
+      ".glmq-cfg-advanced{border-top:0.5px solid var(--dsw-alias-border-l1);padding-top:10px}",
+      ".glmq-cfg-advanced>summary{cursor:pointer;font-size:12.5px;color:var(--dsw-alias-label-secondary);list-style:none;display:inline-flex;align-items:center;gap:6px}",
+      ".glmq-cfg-advanced>summary::-webkit-details-marker{display:none}",
+      ".glmq-cfg-advanced>summary::before{content:'▸';display:inline-block;transition:transform .15s ease;color:var(--dsw-alias-label-tertiary)}",
+      ".glmq-cfg-advanced[open]>summary::before{transform:rotate(90deg)}",
+      ".glmq-cfg-advanced-body{display:flex;flex-direction:column;gap:14px;margin-top:12px}",
+      ".glmq-cfg-error{margin:0;font-size:12px;color:var(--dsw-alias-state-error-primary)}",
+      ".glmq-cfg-status{margin:0;font-size:12.5px;color:var(--dsw-alias-label-secondary)}",
+      ".glmq-cfg-summary{font-size:12.5px;color:var(--dsw-alias-label-secondary)}",
+      "@media (prefers-reduced-motion:reduce){.glmq-cfg-advanced>summary::before{transition:none}}",
+    ].join("");
 
     const CSS = [
       ".glmq-root{box-sizing:border-box;min-width:0;max-width:100%;position:relative;display:inline-flex;order:1}",
@@ -821,6 +915,200 @@ window.__ModuleLoader__.load({
             : null));
     }
 
+    /** 草稿形态:全部按文本编辑,minIntervalSec 保存时再转数字。 */
+    function configDraft(cfg) {
+      return {
+        endpoint: String(cfg?.endpoint || ''),
+        apiKeyRef: String(cfg?.apiKeyRef || ''),
+        organizationId: String(cfg?.organizationId || ''),
+        projectId: String(cfg?.projectId || ''),
+        registry: String(cfg?.registry || ''),
+        minIntervalSec: cfg?.minIntervalSec === null || cfg?.minIntervalSec === undefined ? '' : String(cfg.minIntervalSec),
+        enableSelfUpdate: cfg?.enableSelfUpdate !== false,
+      };
+    }
+
+    function isTeamPlan(cfg) {
+      return String(cfg?.organizationId || '').trim() !== '' && String(cfg?.projectId || '').trim() !== '';
+    }
+
+    function siteModeOf(cfg) {
+      const endpoint = String(cfg?.endpoint || '').trim();
+      if (endpoint === '' || endpoint === SITE_CN) return 'cn';
+      return endpoint === SITE_ZAI ? 'zai' : 'custom';
+    }
+
+    /** 草稿 → { set, unset }:清空的字段走 unset,其余去首尾空格后 set。 */
+    function configPlan(base, draft) {
+      const set = {};
+      const unset = [];
+      const baseDraft = configDraft(base);
+      for (const key of CONFIG_KEYS) {
+        if (key === 'enableSelfUpdate') {
+          if (draft.enableSelfUpdate !== baseDraft.enableSelfUpdate) set.enableSelfUpdate = draft.enableSelfUpdate;
+          continue;
+        }
+        const next = String(draft[key]).trim();
+        if (next === baseDraft[key].trim()) continue;
+        if (next === '') unset.push(key);
+        else set[key] = key === 'minIntervalSec' ? Number(next) : next;
+      }
+      return { set, unset };
+    }
+
+    /** 校验草稿,返回 { field: message },空对象即合法。 */
+    function validateDraft(draft, t) {
+      const problems = {};
+      if (draft.endpoint.trim() !== '' && !URL_RE.test(draft.endpoint.trim())) problems.endpoint = t('cfgInvalidUrl');
+      if (draft.registry.trim() !== '' && !URL_RE.test(draft.registry.trim())) problems.registry = t('cfgInvalidUrl');
+      if (String(draft.minIntervalSec).trim() !== '' && !(Number(draft.minIntervalSec) >= 1)) problems.minIntervalSec = t('cfgInvalidInterval');
+      return problems;
+    }
+
+    /** 插件页「配置」:summary 视图给页面一行摘要,page 视图是带保存的表单。 */
+    function RowConfigEntry({ view, t }) {
+      useLocaleId('en'); // 跟随会话内语言切换重渲染
+      const [state, setState] = React.useState({ phase: 'loading', writable: false, base: null, error: '' });
+      const [draft, setDraft] = React.useState(null);
+      const [edition, setEdition] = React.useState('personal');
+      const [site, setSite] = React.useState('cn');
+      const [apiKeyText, setApiKeyText] = React.useState('');
+      const [clearApiKey, setClearApiKey] = React.useState(false);
+      const [saving, setSaving] = React.useState(false);
+      const [failed, setFailed] = React.useState(false);
+      const [saveError, setSaveError] = React.useState('');
+      const alive = React.useRef(true);
+      React.useEffect(() => () => { alive.current = false; }, []);
+
+      const adopt = React.useCallback((cfg, writable) => {
+        if (!alive.current) return;
+        setState({ phase: 'ready', writable, base: cfg, error: '' });
+        setDraft(configDraft(cfg));
+        setEdition(isTeamPlan(cfg) ? 'team' : 'personal');
+        setSite(siteModeOf(cfg));
+        setApiKeyText('');
+        setClearApiKey(false);
+        setFailed(false);
+        setSaveError('');
+      }, []);
+
+      const load = React.useCallback(async () => {
+        try {
+          const res = await fetch('/api/glm-quota/config', { headers: { accept: 'application/json' } });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          const json = await res.json();
+          if (!json.ok) throw new Error(json.error || 'load failed');
+          adopt(json.config, Boolean(json.writable));
+        } catch (error) {
+          if (alive.current) setState({ phase: 'error', writable: false, base: null, error: String(error.message || error) });
+        }
+      }, [adopt]);
+      React.useEffect(() => { load(); }, [load]);
+
+      const edit = (key, value) => setDraft((d) => ({ ...d, [key]: value }));
+      const discard = () => adopt(state.base, state.writable);
+      const problems = draft ? validateDraft(draft, t) : {};
+      const plan = draft && state.base ? configPlan(state.base, draft) : { set: {}, unset: [] };
+      const apiKeyStaged = apiKeyText.trim() !== '';
+      const dirty = Boolean(draft) && (Object.keys(plan.set).length > 0 || plan.unset.length > 0 || clearApiKey || apiKeyStaged);
+      const invalid = Object.keys(problems).length > 0;
+
+      const save = async () => {
+        if (!dirty || invalid || saving) return;
+        setSaving(true);
+        setFailed(false);
+        setSaveError('');
+        try {
+          const body = { set: { ...plan.set }, unset: plan.unset.filter((key) => key !== 'apiKey') };
+          if (apiKeyStaged) body.set.apiKey = apiKeyText.trim();
+          else if (clearApiKey) body.clearApiKey = true;
+          const res = await fetch('/api/glm-quota/config', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify(body),
+          });
+          const json = await res.json().catch(() => null);
+          if (!res.ok || !json?.ok) throw new Error(json?.error || 'HTTP ' + res.status);
+          adopt(json.config, state.writable);
+        } catch (error) {
+          if (alive.current) {
+            setFailed(true);
+            setSaveError(String(error.message || error));
+          }
+        } finally {
+          if (alive.current) setSaving(false);
+        }
+      };
+
+      if (view === 'summary') {
+        if (state.phase !== 'ready') return null;
+        const siteLabel = site === 'custom' ? state.base.endpoint : site === 'zai' ? t('cfgSiteZai') : t('cfgSiteCn');
+        return h('span', { className: 'glmq-cfg-summary' }, `${isTeamPlan(state.base) ? t('cfgTeam') : t('cfgPersonal')} · ${siteLabel}`);
+      }
+      if (state.phase === 'loading') return h('p', { className: 'glmq-cfg-status', role: 'status' }, t('loading'));
+      if (state.phase === 'error' || !draft) {
+        return h('p', { className: 'glmq-cfg-status', role: 'status' }, `${t('cfgLoadFailed')}: ${state.error}`);
+      }
+
+      const readOnly = !state.writable;
+      const apiKeyConfigured = Boolean(state.base.hasApiKey) && !clearApiKey;
+      return h(SettingsForm, {
+        state: { available: true, writable: state.writable, dirty, invalid, saving, failed },
+        labels: { save: t('cfgSave'), saving: t('cfgSaving'), saveFailed: t('cfgSaveFailed'), readOnly: t('cfgReadOnly'), unavailable: t('cfgUnavailable') },
+        onSave: save,
+        onDiscard: discard,
+      }, h('div', { className: 'glmq-cfg' },
+        h(SegmentedControl, {
+          id: 'glmq-cfg-site', label: t('cfgSiteLabel'), value: site, disabled: readOnly,
+          options: [
+            { value: 'cn', label: t('cfgSiteCn') },
+            { value: 'zai', label: t('cfgSiteZai') },
+            { value: 'custom', label: t('cfgSiteCustom') },
+          ],
+          onChange: (value) => {
+            setSite(value);
+            if (value !== 'custom') edit('endpoint', value === 'zai' ? SITE_ZAI : SITE_CN);
+          },
+        }),
+        site === 'custom'
+          ? h(SettingsValueField, { id: 'glmq-cfg-endpoint', label: t('cfgEndpoint'), text: draft.endpoint, placeholder: SITE_CN, onEdit: (text) => edit('endpoint', text), invalid: Boolean(problems.endpoint), invalidLabel: problems.endpoint, disabled: readOnly })
+          : null,
+        h(SettingsValueField, { id: 'glmq-cfg-apiref', label: t('cfgApiKeyRef'), text: draft.apiKeyRef, placeholder: 'ZAI_CODING_CN_API_KEY → ZAI_API_KEY', onEdit: (text) => edit('apiKeyRef', text), hint: t('cfgApiKeyRefHint'), disabled: readOnly }),
+        h('div', { className: 'glmq-cfg-switch' },
+          h('span', { id: 'glmq-cfg-selfupdate-label' }, t('cfgSelfUpdate')),
+          h(Switch, { checked: draft.enableSelfUpdate, onChange: (checked) => edit('enableSelfUpdate', checked), label: t('cfgSelfUpdate'), describedBy: 'glmq-cfg-selfupdate-label', disabled: readOnly })),
+        h(SegmentedControl, {
+          id: 'glmq-cfg-edition', label: t('cfgEditionLabel'), value: edition, disabled: readOnly,
+          options: [
+            { value: 'personal', label: t('cfgPersonal') },
+            { value: 'team', label: t('cfgTeam') },
+          ],
+          // 切回个人版即清掉两个团队字段;切到团队版只展开字段,等用户填写
+          onChange: (value) => {
+            setEdition(value);
+            if (value === 'personal') {
+              edit('organizationId', '');
+              edit('projectId', '');
+            }
+          },
+        }),
+        edition === 'personal'
+          ? h('p', { className: 'glmq-cfg-hint' }, t('cfgPersonalHint'))
+          : h(React.Fragment, null,
+            h(SettingsValueField, { id: 'glmq-cfg-org', label: t('cfgOrgId'), text: draft.organizationId, placeholder: 'org-…', onEdit: (text) => edit('organizationId', text), disabled: readOnly }),
+            h(SettingsValueField, { id: 'glmq-cfg-proj', label: t('cfgProjId'), text: draft.projectId, placeholder: 'proj_…', onEdit: (text) => edit('projectId', text), hint: t('cfgTeamHint'), disabled: readOnly })),
+        h('details', { className: 'glmq-cfg-advanced' },
+          h('summary', null, t('cfgAdvanced')),
+          h('div', { className: 'glmq-cfg-advanced-body' },
+            h(SettingsSecretField, { id: 'glmq-cfg-apikey', label: t('cfgApiKey'), text: apiKeyText, onEdit: setApiKeyText, configured: apiKeyConfigured, stateLabel: apiKeyConfigured ? t('cfgApiKeySet') : t('cfgApiKeyUnset'), hint: t('cfgApiKeyHint'), disabled: readOnly }),
+            state.base.hasApiKey
+              ? h('button', { type: 'button', className: 'glmq-btn glmq-btn-ghost', onClick: () => setClearApiKey(!clearApiKey) }, clearApiKey ? t('cancel') : t('cfgApiKeyClear'))
+              : null,
+            h(SettingsValueField, { id: 'glmq-cfg-registry', label: t('cfgRegistry'), text: draft.registry, placeholder: 'https://registry.npmjs.org', onEdit: (text) => edit('registry', text), invalid: Boolean(problems.registry), invalidLabel: problems.registry, disabled: readOnly }),
+            h(SettingsValueField, { id: 'glmq-cfg-interval', label: t('cfgMinInterval'), text: draft.minIntervalSec, placeholder: '60', numeric: true, onEdit: (text) => edit('minIntervalSec', text), invalid: Boolean(problems.minIntervalSec), invalidLabel: problems.minIntervalSec, hint: t('cfgMinIntervalHint'), disabled: readOnly }))),
+        saveError ? h('p', { className: 'glmq-cfg-error', role: 'alert' }, saveError) : null));
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
@@ -854,7 +1142,7 @@ window.__ModuleLoader__.load({
         }
 
         const style = document.createElement('style');
-        style.textContent = CSS;
+        style.textContent = CSS + CONFIG_CSS;
         style.setAttribute('data-plugin', 'dsh-glm-quota-dock');
         document.head.appendChild(style);
         ctx.effect(() => () => style.remove(), 'glm-quota-dock: styles');
@@ -864,6 +1152,12 @@ window.__ModuleLoader__.load({
           id: 'glm-quota',
           order: 1,
         }, (props) => h(QuotaWidget, { ...props, t, loc: localeHub.id })));
+
+        // 插件页该行的「配置」按钮:summary 视图是页面描述处的一行摘要,page 视图是表单
+        ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
+          name: 'plugins.row.config',
+          key: `${PACKAGE_NAME}#${ROW_ID}`,
+        }, (props) => h(RowConfigEntry, { ...props, t })));
       },
     };
   },

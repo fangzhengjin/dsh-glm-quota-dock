@@ -4,6 +4,8 @@
 //   GET  /api/glm-quota          缓存的额度数据(client 轮询)
 //   GET  /api/glm-quota/version  最新发布版本(走 pnpm/npm 同源的 registry 配置)
 //   POST /api/glm-quota/update   在本 profile 内执行 pnpm 自更新
+//   GET  /api/glm-quota/config   当前配置快照(插件页「配置」表单读取,不回显 apiKey)
+//   POST /api/glm-quota/config   以 set/unset 提交改动,经 configEditor 写回并重载
 //
 // API Key 不会离开 Host 进程:它从凭据服务解析(config.apiKeyRef,未配置时按
 // ZAI_CODING_CN_API_KEY → ZAI_API_KEY 依次尝试),或取 config.apiKey——与
@@ -27,6 +29,7 @@ import path from "node:path";
 import os from "node:os";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
+import Schema from "@deepseek-ai/schemastery";
 
 const run = promisify(execFileCb);
 
@@ -52,45 +55,22 @@ const CLIENT_IDLE_POLL_MS = 5 * 60_000;
 const CLIENT_UPDATE_CHECK_MS = 60 * 60_000;
 
 /**
- * Standard Schema v1 最小实现(官方要求导出 Config schema 校验配置;本包零依赖,
- * 不引入 Schemastery,直接实现 Cordis 要求的 '~standard' 接口):加载时校验类型、
- * 填充默认值,非法配置让插件加载失败并给出明确错误。
+ * 配置 schema(官方要求 Host 插件导出 Schemastery schema):加载时校验类型,并让
+ * 设置页与 agent 工具通过 Config.listConfigs 读到可渲染的结构。默认值不写在这里,
+ * 仍由 DEFAULT_ENDPOINT 等常量在使用处兜底,保证只有一处真源。
  */
-export const Config = {
-  vendor: "glm-quota-dock",
-  version: 1,
-  "~standard": {
-    validate(value) {
-      const input = value && typeof value === "object" ? value : {};
-      const out = {};
-      const issues = [];
-      for (const key of ["endpoint", "apiKey", "apiKeyRef", "registry", "organizationId", "projectId"]) {
-        if (input[key] === undefined || input[key] === null) continue;
-        if (typeof input[key] !== "string" || input[key].trim() === "") {
-          issues.push({ message: `${key} must be a non-empty string`, path: [key] });
-        } else {
-          out[key] = input[key];
-        }
-      }
-      for (const key of ["endpoint", "registry"]) {
-        if (typeof out[key] === "string" && !/^https?:\/\//i.test(out[key].trim())) {
-          issues.push({ message: `${key} must be an http(s) URL`, path: [key] });
-        }
-      }
-      if (input.minIntervalSec !== undefined && input.minIntervalSec !== null) {
-        const n = Number(input.minIntervalSec);
-        if (!Number.isFinite(n) || n <= 0) issues.push({ message: "minIntervalSec must be a positive number", path: ["minIntervalSec"] });
-        else out.minIntervalSec = n;
-      }
-      if (input.enableSelfUpdate !== undefined && input.enableSelfUpdate !== null) {
-        if (typeof input.enableSelfUpdate !== "boolean") issues.push({ message: "enableSelfUpdate must be a boolean", path: ["enableSelfUpdate"] });
-        else out.enableSelfUpdate = input.enableSelfUpdate;
-      }
-      if (issues.length > 0) return { issues };
-      return { value: out };
-    },
-  },
-};
+export const Config = Schema.object({
+  endpoint: Schema.string().pattern(/^https?:\/\/\S+$/i).description("上游 API 地址,留空用 https://open.bigmodel.cn;全球站用户改为 https://api.z.ai"),
+  minIntervalSec: Schema.number().min(1).description("上游最小请求间隔(秒),留空用 60,下限 30"),
+  apiKeyRef: Schema.string().description("凭据引用名,与模型页写入的引用一致;留空时依次尝试 ZAI_CODING_CN_API_KEY、ZAI_API_KEY"),
+  apiKey: Schema.string().role("secret").description("直接内联 key,不推荐,优先用凭据引用"),
+  organizationId: Schema.string().description("团队版组织 ID(org- 开头),与 projectId 同时配置即启用团队模式"),
+  projectId: Schema.string().description("团队版项目 ID(proj_ 开头)"),
+  registry: Schema.string().pattern(/^https?:\/\/\S+$/i).description("「可更新」检查用的 registry,留空读 npm 配置"),
+  enableSelfUpdate: Schema.boolean().description("设为 false 关闭面板「可更新」入口与 Host 自更新接口"),
+});
+
+const CONFIG_KEYS = ["endpoint", "minIntervalSec", "apiKeyRef", "apiKey", "organizationId", "projectId", "registry", "enableSelfUpdate"];
 
 /** 声明依赖顺序:排在这些服务之后激活,保证 ctx.get 一定能取到。 */
 export const inject = ["connection", "credentials"];
@@ -442,6 +422,57 @@ function json(payload, status = 200) {
   });
 }
 
+/** 表单读用的配置快照:字符串字段缺省为空串,apiKey 只告知是否已配置、绝不回显。 */
+function configSnapshot(config) {
+  const out = {};
+  for (const key of CONFIG_KEYS) {
+    if (key === "apiKey") continue;
+    out[key] = typeof config?.[key] === "string" ? config[key] : "";
+  }
+  out.minIntervalSec = Number.isFinite(config?.minIntervalSec) ? config.minIntervalSec : null;
+  out.enableSelfUpdate = config?.enableSelfUpdate !== false;
+  out.hasApiKey = typeof config?.apiKey === "string" && config.apiKey.trim().length > 0;
+  return out;
+}
+
+function readConfig(ctx, config) {
+  const editor = ctx.get("configEditor");
+  const entry = ctx.fiber?.entry;
+  return json({ ok: true, entry, writable: Boolean(editor && entry !== undefined), config: configSnapshot(config) });
+}
+
+/** 把表单提交的 set/unset 合并到当前配置,先过 Config 校验,再交给 configEditor 写回。 */
+async function writeConfig(ctx, body) {
+  const editor = ctx.get("configEditor");
+  const entry = ctx.fiber?.entry;
+  if (!editor || typeof editor.edit !== "function" || entry === undefined) {
+    return json({ ok: false, error: "configuration cannot be saved in this profile" }, 400);
+  }
+  const patch = {};
+  const set = body && typeof body.set === "object" && body.set !== null ? body.set : {};
+  for (const key of Object.keys(set)) {
+    if (CONFIG_KEYS.includes(key)) patch[key] = set[key];
+  }
+  const unset = new Set(
+    (Array.isArray(body?.unset) ? body.unset : []).filter((key) => CONFIG_KEYS.includes(key)),
+  );
+  if (body?.clearApiKey === true) unset.add("apiKey");
+  let merged;
+  try {
+    const saved = await editor.edit(entry, (current) => {
+      merged = { ...(current && typeof current === "object" ? current : {}) };
+      for (const key of unset) delete merged[key];
+      Object.assign(merged, patch);
+      // 先在本地过一遍 schema,非法值当场拒绝,不把错误留到 Loader 重载时才暴露
+      Config(merged);
+      return merged;
+    });
+    return json({ ok: true, config: configSnapshot(saved ?? merged) });
+  } catch (error) {
+    return json({ ok: false, error: errorMessage(error) }, 400);
+  }
+}
+
 function pnpmCandidates() {
   const list = [];
   if (process.env.PNPM_PATH) list.push([process.execPath, process.env.PNPM_PATH]);
@@ -529,5 +560,18 @@ export function apply(ctx, config) {
       return updateInflight;
     },
   });
-  return [dispose, disposeVersion, disposeUpdate];
+
+  // 配置读写:插件页「配置」按钮打开的表单经这条路由维护 entry config。GET 不回显
+  // apiKey;POST 以 set/unset 描述改动,合并后先过 Config 校验再交给 configEditor 写回
+  // profile 补丁层,保存后本插件随之重载。
+  const disposeConfig = connection.fetch.register({
+    path: "/api/glm-quota/config",
+    methods: ["GET", "POST"],
+    requestBody: "buffered",
+    fetch: async (request) => {
+      if (request.method !== "POST") return readConfig(ctx, config);
+      return writeConfig(ctx, await request.json().catch(() => null));
+    },
+  });
+  return [dispose, disposeVersion, disposeUpdate, disposeConfig];
 }

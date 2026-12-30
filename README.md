@@ -86,7 +86,12 @@ dsh plugin --profile <你的profile> add <克隆目录的绝对路径>
 
 ## 配置
 
-在安装时生成的 Cordis entry 的 `config` 下调整(改完重启):
+推荐直接在**插件页**点本插件行的「配置」按钮维护:上方是通用项(API 站点三选一、
+凭据引用名、自更新开关),下方切换「个人版 / 团队版」填写差异字段(团队版为组织 ID
+与项目 ID),「高级」里是内联 API Key、registry 与最小请求间隔。保存即写入 profile
+补丁层并自动重载插件。
+
+也可以手改安装时生成的 Cordis entry 的 `config`(改完重启),字段如下:
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
@@ -121,7 +126,8 @@ dsh plugin --profile <你的profile> add <克隆目录的绝对路径>
 
 #### 第二步:写入配置
 
-编辑 **profile 目录下的 `cordis.patch.yml`**(默认 `~/.dsh/profiles/desktop/cordis.patch.yml`,
+在插件页点本插件的「配置」,切到「团队版」填入两个 ID 后保存即可。也可以手改
+**profile 目录下的 `cordis.patch.yml`**(默认 `~/.dsh/profiles/desktop/cordis.patch.yml`,
 这是你的补丁层,插件的 entry id 为 `glm-quota-dock`),追加一段:
 
 ```yaml
