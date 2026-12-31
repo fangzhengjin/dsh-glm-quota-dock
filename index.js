@@ -9,16 +9,20 @@
 // ZAI_CODING_CN_API_KEY → ZAI_API_KEY 依次尝试),或取 config.apiKey——与
 // dsh-llm-pi-ai 为 GLM 路由读取同一凭据引用的方式一致。
 //
-// 上游端点(官方 glm-plan-usage / ZCode 监控接口):
+// 上游端点(官方 glm-plan-usage / ZCode 监控接口),Authorization 为裸 key 无 Bearer 前缀,
+// 响应统一为 { code: 200, success: true, data: ... }。
+//
+// 个人版:
 //   GET {endpoint}/api/monitor/usage/quota/limit
 //   GET {endpoint}/api/monitor/usage/model-usage?startTime=...&endTime=...
-//   Authorization: <裸 key,无 Bearer 前缀>
-//   -> { code: 200, success: true, data: ... }
 //
-// 团队版 Coding Plan(组织/项目维度):监控接口默认查个人套餐,团队版必须
-// 追加 ?type=2 并附带 Bigmodel-Organization / Bigmodel-Project 两个请求头,
-// 否则返回 {"code":500,"msg":"当前用户不存在coding plan"}。配置
-// organizationId + projectId 即启用团队模式(见 README「团队版 Coding Plan」)。
+// 团队版 Coding Plan(组织/项目维度,配置 organizationId + projectId 即启用):
+//   GET {endpoint}/api/monitor/usage/quota/limit?type=2
+//   GET {endpoint}/api/monitor/credit-usage/usage-detail?startTime=...&endTime=...&type=3&usageType=MODEL
+// 两条都要附带 Bigmodel-Organization / Bigmodel-Project 头,额度接口缺 type=2 会返回
+// {"code":500,"msg":"当前用户不存在coding plan"}。明细接口是另一条路径,type=3 为当前
+// key 所属项目维度(type=2 是企业汇总,仅主账号 Web 登录态可查,API key 会 500),
+// 时间窗不超过 24 小时返回 HOUR 粒度,更长为 DAY。
 
 import Schema from "@deepseek-ai/schemastery";
 
@@ -26,6 +30,7 @@ const DEFAULT_REFS = ["ZAI_CODING_CN_API_KEY", "ZAI_API_KEY"];
 const DEFAULT_ENDPOINT = "https://open.bigmodel.cn";
 const QUOTA_PATH = "/api/monitor/usage/quota/limit";
 const MODEL_USAGE_PATH = "/api/monitor/usage/model-usage";
+const CREDIT_USAGE_PATH = "/api/monitor/credit-usage/usage-detail";
 const MIN_INTERVAL_MS = 30_000;
 const DEFAULT_INTERVAL_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 20_000;
@@ -244,8 +249,33 @@ function teamContext(config) {
   };
 }
 
+/**
+ * 团队版 credit-usage 响应归一化为个人版 model-usage 的形状,Client 只消费一种结构。
+ * 个人版 tokensUsage 等是顶层等长数组,团队版则按模型各带一串逐点序列,这里按点
+ * 求和还原成总量曲线。团队版没有逐小时调用次数,不给 modelCallCount 与
+ * totalModelCallCount,Client 据此省略调用次数段。
+ */
+function normalizeTeamUsage(data) {
+  const mu = data?.modelUsage;
+  const xTime = Array.isArray(mu?.xTime) ? mu.xTime : [];
+  const rows = Array.isArray(mu?.modelDataList) ? mu.modelDataList : [];
+  if (xTime.length === 0 || rows.length === 0) return null;
+  const sumSeries = (pick) => xTime.map((_, i) => rows.reduce((sum, row) => sum + (Number(pick(row)?.[i]) || 0), 0));
+  return {
+    // 个人版把总量与模型明细一起放在 totalUsage 下,且总量字段叫 totalTokensUsage;团队版
+    // 的 totalTokens 与顶层 modelSummaryList 按此形状并进去,Client 只认一种结构
+    totalUsage: {
+      ...(mu.totalUsage ?? {}),
+      totalTokensUsage: mu.totalUsage?.totalTokens,
+      modelSummaryList: Array.isArray(mu.modelSummaryList) ? mu.modelSummaryList : [],
+    },
+    x_time: xTime,
+    tokensUsage: sumSeries((row) => row.totalTokensUsage),
+  };
+}
+
 // 拉取并缓存:先解析 key(失败 = 未配置,configured:false);额度主请求失败
-// 则整体失败;model-usage 为辅,失败不阻塞。已有缓存时降级为 stale 数据。
+// 则整体失败;用量明细为辅,失败不阻塞。已有缓存时降级为 stale 数据。
 async function refresh(ctx, config) {
   let key;
   try {
@@ -264,7 +294,7 @@ async function refresh(ctx, config) {
     const team = teamContext(config);
     const quotaUrl = team ? `${base}${QUOTA_PATH}?type=2` : base + QUOTA_PATH;
     const usageUrl = team
-      ? `${base}${MODEL_USAGE_PATH}?${usageWindow()}&type=2`
+      ? `${base}${CREDIT_USAGE_PATH}?${usageWindow()}&type=3&usageType=MODEL`
       : `${base}${MODEL_USAGE_PATH}?${usageWindow()}`;
     const [quotaResult, usageResult] = await Promise.allSettled([
       getJson(quotaUrl, key, team?.headers),
@@ -276,7 +306,12 @@ async function refresh(ctx, config) {
       configured: true,
       planType: team ? "team" : "personal",
       quota: quotaResult.value.data ?? null,
-      modelUsage: usageResult.status === "fulfilled" ? (usageResult.value.data ?? null) : null,
+      modelUsage:
+        usageResult.status === "fulfilled"
+          ? team
+            ? normalizeTeamUsage(usageResult.value.data)
+            : (usageResult.value.data ?? null)
+          : null,
       modelUsageError: usageResult.status === "rejected" ? errorMessage(usageResult.reason) : null,
       fetchedAt: Date.now(),
       // 下发客户端轮询参数与能力开关,client 不再各自硬编码

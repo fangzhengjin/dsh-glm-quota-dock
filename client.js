@@ -30,7 +30,7 @@ window.__ModuleLoader__.load({
 
     // This bundle's own version (the page/Client half; hand-synced with
     // package.json because a browser bundle cannot read it at runtime).
-    const PLUGIN_VERSION = "1.7.0";
+    const PLUGIN_VERSION = "1.7.1";
     // Provider ids that denote a GLM Coding Plan route. `zai` is DSH's built-in
     // GLM provider id; the rest cover the common custom ids. Ids containing
     // "coding" match by pattern. The modelSelection projection carries no
@@ -68,7 +68,8 @@ window.__ModuleLoader__.load({
         usagePage: "在浏览器中打开用量页",
         cancel: "取消",
         absUsage: "已用 {a}/{b} · 剩余 {c}",
-        sparkTip: "{range} · 峰值 {peak} token · {calls} 次调用",
+        sparkTip: "{range} · 峰值 {peak} token",
+        sparkTipCalls: "{range} · 峰值 {peak} token · {calls} 次调用",
         planTipSuffix: "。当前档位：",
         seg5h: "5h",
         segWeek: "周",
@@ -135,7 +136,8 @@ window.__ModuleLoader__.load({
         usagePage: "Open usage page in browser",
         cancel: "Cancel",
         absUsage: "{a}/{b} used · {c} left",
-        sparkTip: "{range} · peak {peak} tokens · {calls} calls",
+        sparkTip: "{range} · peak {peak} tokens",
+        sparkTipCalls: "{range} · peak {peak} tokens · {calls} calls",
         planTipSuffix: ". Current tier: ",
         seg5h: "5h",
         segWeek: "wk",
@@ -381,11 +383,13 @@ window.__ModuleLoader__.load({
       return limitAccent(limit, type);
     }
 
-    function fmtCompact(value, locale) {
+    // token 数固定用 K/M/B,不跟随界面语言:中文 compact 只有万/亿两档,
+    // 万级数字会拖到五六位,且与 README 截图、智谱控制台的惯用单位不一致
+    function fmtCompact(value) {
       const n = Number(value);
       if (!Number.isFinite(n)) return "0";
       try {
-        return new Intl.NumberFormat(locale, { notation: "compact", maximumFractionDigits: 1 }).format(n);
+        return new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(n);
       } catch {
         return String(n);
       }
@@ -641,7 +645,7 @@ window.__ModuleLoader__.load({
     }
 
     function QuotaWidget({ t, loc: locProp, useProjection }) {
-      const loc = useLocaleId(locProp);
+      useLocaleId(locProp); // 只为跟随会话内语言切换重渲染
       // Show only when the session routes through a GLM Coding Plan provider
       // (a coding endpoint whose usage draws on the plan quota) with a glm-*
       // model. Plain-API glm routes bill the prepaid balance and never touch
@@ -886,15 +890,16 @@ window.__ModuleLoader__.load({
               const calls = Array.isArray(mu.modelCallCount) ? mu.modelCallCount : [];
               const peak = series.length > 0 ? Math.max(...series) : 0;
               const callsSum = calls.reduce((sum, n) => sum + (Number(n) || 0), 0);
+              const hasCalls = calls.length > 0;
               const spark =
                 series.length > 0 && peak > 0
                   ? h(
                       "div",
                       {
                         className: "glmq-spark",
-                        title: String(t("sparkTip") || "{range} · {peak} · {calls}")
+                        title: String(t(hasCalls ? "sparkTipCalls" : "sparkTip"))
                           .replace("{range}", times.length > 0 ? `${times[0]} – ${times[times.length - 1]}` : "-")
-                          .replace("{peak}", fmtCompact(peak, loc))
+                          .replace("{peak}", fmtCompact(peak))
                           .replace("{calls}", String(callsSum)),
                       },
                       series.map((value, i) => {
@@ -925,7 +930,7 @@ window.__ModuleLoader__.load({
                     onClick: () => setUsageOpen((value) => !value),
                   },
                   h("span", { className: "glmq-limit-label" }, t("usage24h")),
-                  h("span", { className: "glmq-limit-value" }, fmtCompact(total.totalTokensUsage, loc)),
+                  h("span", { className: "glmq-limit-value" }, fmtCompact(total.totalTokensUsage)),
                   h("span", { className: "glmq-usage-chev" }, CHEVRON_ICON),
                 ),
                 usageOpen ? spark : null,
@@ -938,13 +943,13 @@ window.__ModuleLoader__.load({
                           "li",
                           { key: model.modelName },
                           h("span", null, model.modelName),
-                          h("span", { className: "glmq-detail-usage" }, fmtCompact(model.totalTokens, loc)),
+                          h("span", { className: "glmq-detail-usage" }, fmtCompact(model.totalTokens)),
                         ),
                       ),
                     )
                   : null,
-                usageOpen
-                  ? h("div", { className: "glmq-meta" }, `${total.totalModelCallCount ?? 0} ${t("calls")}`)
+                usageOpen && total.totalModelCallCount != null
+                  ? h("div", { className: "glmq-meta" }, `${total.totalModelCallCount} ${t("calls")}`)
                   : null,
               );
             })(),

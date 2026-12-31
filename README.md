@@ -148,8 +148,9 @@ dsh plugin --profile <你的profile> add <克隆目录的绝对路径>
 
 #### 已知差异
 
-- 团队版模型用量接口(`model-usage`)对组织维度返回空数据(团队页面用的是另一组
-  统计接口),因此团队模式下 24h 用量卡片可能为空;额度 pill 与额度卡片不受影响。
+- 团队版的 24h 用量走另一条接口 `credit-usage/usage-detail?type=3&usageType=MODEL`
+  (`model-usage` 对团队 key 返回空),Host 归一化成与个人版相同的形状后再下发。
+  该接口不提供逐小时调用次数,团队模式下卡片不显示「N 次调用」一行。
 - 团队限额的窗口语义(`unit` 字段)随套餐档位变化(观察到「5 小时 + 月度」与
   「5 小时 + 滚动周」两种组合),插件对无法识别的窗口只显示「积分」基础词,
   不猜测窗口名;百分比与重置时间始终准确。
@@ -161,8 +162,9 @@ dsh plugin --profile <你的profile> add <克隆目录的绝对路径>
         │
         ▼
 Host 半部调用官方监控端点(裸 key 鉴权,与官方 glm-plan-usage 一致):
-  GET {endpoint}/api/monitor/usage/quota/limit     ← 各窗口百分比/重置时间
-  GET {endpoint}/api/monitor/usage/model-usage     ← 近 24h 按模型用量
+  GET {endpoint}/api/monitor/usage/quota/limit                        ← 各窗口百分比/重置时间
+  GET {endpoint}/api/monitor/usage/model-usage                        ← 近 24h 按模型用量(个人版)
+  GET {endpoint}/api/monitor/credit-usage/usage-detail?type=3&…       ← 近 24h 按模型用量(团队版)
         │  60s 内存缓存 + 并发去重,手动刷新另加 5s 节流
         ▼
 注册认证路由(DSH /api 信任栅栏 + 浏览器签名 cookie):
