@@ -1,6 +1,6 @@
 {
   "name": "dsh-glm-quota-dock",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "type": "module",
   "main": "index.js",
   "description": "Shows GLM Coding Plan quota usage and the 5-hour window reset countdown next to the session stats row.",
