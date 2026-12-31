@@ -1,6 +1,8 @@
 {
   "$schema": "https://biomejs.dev/schemas/2.6.12/schema.json",
   "formatter": {
-    "lineWidth": 120
+    "lineWidth": 120,
+    "indentStyle": "space",
+    "indentWidth": 2
   }
 }
