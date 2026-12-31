@@ -6,28 +6,23 @@
 // authenticates it) and shows the highest quota percentage, colored by
 // threshold; clicking it opens a detail panel with every limit, reset times,
 // and a manual refresh.
-// Also registers the plugin page's row configuration form (plugins.row.config),
+// Also registers the bundle's configuration form on its plugin page (plugins.bundle.config),
 // which reads and writes the entry config through the Host's /api/glm-quota/config.
 window.__ModuleLoader__.load({
   id: 'dsh-glm-quota-dock',
   factory(require) {
     const React = require('react');
     const h = React.createElement;
-    const { SettingsForm, SettingsValueField, SettingsSecretField, SegmentedControl, Switch } = require('@deepseek-ai/dsh-client-ui-primitives');
+    const { SettingsForm, SettingsValueField, SettingsSecretField, SegmentedControl, Menu, Button, IconChevronDownOutlineRegular } = require('@deepseek-ai/dsh-client-ui-primitives');
 
     const NS = 'glm-quota-dock';
     const POLL_MS = 30_000;
     const IDLE_AFTER_MS = 5 * 60_000;  // no key/pointer/wheel input for 5 min → idle
     const IDLE_POLL_MS = 5 * 60_000;   // idle re-poll cadence
 
-    // This bundle's own version (the page/Client half; still hand-synced with
-    // package.json because a browser bundle cannot read it at runtime). The Host
-    // now reports ITS loaded version via payload.client.version, so a forgotten
-    // bump shows up as a visible "host restart pending / page outdated" footer
-    // hint instead of a silently wrong number.
-    const PLUGIN_VERSION = '1.6.0';
-    const UPDATE_CHECK_MS = 60 * 60_000; // re-check the Host for a newer release hourly
-    let updateCheck = { at: 0, latest: null }; // module-level: shared across mounts
+    // This bundle's own version (the page/Client half; hand-synced with
+    // package.json because a browser bundle cannot read it at runtime).
+    const PLUGIN_VERSION = '1.7.0';
     // Provider ids that denote a GLM Coding Plan route. `zai` is DSH's built-in
     // GLM provider id; the rest cover the common custom ids. Ids containing
     // "coding" match by pattern. The modelSelection projection carries no
@@ -53,65 +48,55 @@ window.__ModuleLoader__.load({
         unitWeek: '周',
         unitMonth: '月',
         unitDay: '天',
-        resetIn: '重置',
+        resetIn: '重置于',
         today: '今日',
         refresh: '刷新',
         loading: '读取中…',
         error: '额度获取失败',
-        stale: '数据过期',
-        cachedPrefix: '缓存于',
+        stale: '拉取失败',
+        cachedPrefix: '更新于',
         usage24h: '近 24 小时 Token',
         calls: '次调用',
         usagePage: '在浏览器中打开用量页',
-        newVersion: '可更新',
-        confirmUpdate: '更新插件到 {v}?',
         cancel: '取消',
-        confirm: '更新',
-        updating: '更新中…',
-        updateFailed: '更新失败',
-        updateDone: '已更新,刷新页面',
         absUsage: '已用 {a}/{b} · 剩余 {c}',
         sparkTip: '{range} · 峰值 {peak} token · {calls} 次调用',
-        planTipSuffix: '。当前档位:',
+        planTipSuffix: '。当前档位：',
         seg5h: '5h',
         segWeek: '周',
         segTool: '工具',
-        planDescV1: '历史版本 V1:5 小时滚动 Token 窗口 + 月度工具调用额度',
-        planDescV2: '历史版本 V2:Token 窗口制,含每周窗口',
-        planDescCredit: '新版积分套餐:按 Token 消耗积分抵扣',
+        planDescV1: '历史版本 V1：5 小时滚动 Token 窗口和月度工具调用额度',
+        planDescV2: '历史版本 V2：Token 窗口制，含每周窗口',
+        planDescCredit: '新版积分套餐：按 Token 消耗扣减积分',
         teamName: 'GLM 团队',
         segCredit: '积分',
         segQuota: '额度',
-        restartHint: '宿主待重启',
-        restartTitle: 'Host 半部已更新,重启 DSH 后才会生效',
-        pageStaleHint: '页面待刷新',
-        pageStaleTitle: 'Host 半部已是新版本,刷新页面即可同步',
-        alreadyLatest: '已是最新',
-        updateRestart: '已更新,请重启 DSH',
         cfgSiteLabel: 'API 站点',
         cfgSiteCn: '国内站',
         cfgSiteZai: '全球站',
         cfgSiteCustom: '自定义',
         cfgEndpoint: '站点地址',
         cfgApiKeyRef: '凭据引用名',
-        cfgApiKeyRefHint: '与模型页写入的引用一致,留空时依次尝试 ZAI_CODING_CN_API_KEY、ZAI_API_KEY',
-        cfgSelfUpdate: '检查并一键更新到新版本',
+        cfgApiKeyRefHint: '与模型页里 GLM 供应商的凭据引用名一致。留空则保存时依次测试 ZAI_CODING_CN_API_KEY、ZAI_API_KEY 和模型页里 API 地址属于当前站点的引用，采用第一个能调通的',
+        cfgApiKeyRefDefault: '留空，保存时自动选定',
+        cfgApiKeyRefCustom: '手动输入…',
+        cfgApiKeyRefPick: '从模型页引用中选择',
+        cfgRefUnconfigured: '未配置',
         cfgEditionLabel: '套餐类型',
         cfgPersonal: '个人版',
         cfgTeam: '团队版',
-        cfgPersonalHint: '个人版直接使用模型页配置的凭据引用,没有额外字段',
+        cfgPersonalHint: '个人版没有额外字段',
         cfgOrgId: '组织 ID',
         cfgProjId: '项目 ID',
-        cfgTeamHint: '团队版 Coding Plan 的组织 ID 与项目 ID,同时填写即启用团队模式',
+        cfgTeamHint: '团队版两项都必填',
         cfgAdvanced: '高级',
         cfgApiKey: '内联 API Key',
-        cfgApiKeyHint: '不推荐,优先用凭据引用。留空保持不变',
+        cfgApiKeyHint: '不推荐，优先用凭据引用名。留空则保留已保存的 Key',
         cfgApiKeySet: '已配置',
         cfgApiKeyUnset: '未配置',
         cfgApiKeyClear: '清除已保存的 Key',
-        cfgRegistry: '更新检查 registry',
-        cfgMinInterval: '最小请求间隔(秒)',
-        cfgMinIntervalHint: '留空用 60,低于 30 按 30 处理',
+        cfgMinInterval: '最小请求间隔（秒）',
+        cfgMinIntervalHint: '留空用 60，低于 30 按 30 处理',
         cfgInvalidUrl: '需为 http(s) 地址',
         cfgInvalidInterval: '需为不小于 1 的数字',
         cfgSave: '保存',
@@ -129,23 +114,17 @@ window.__ModuleLoader__.load({
         unitWeek: 'wk',
         unitMonth: 'mo',
         unitDay: 'd',
-        resetIn: 'resets',
+        resetIn: 'resets in',
         today: '',
         refresh: 'Refresh',
         loading: 'Loading…',
         error: 'Quota unavailable',
-        stale: 'stale',
-        cachedPrefix: 'cached',
+        stale: 'fetch failed',
+        cachedPrefix: 'updated',
         usage24h: 'Tokens (last 24h)',
         calls: 'calls',
         usagePage: 'Open usage page in browser',
-        newVersion: 'Update',
-        confirmUpdate: 'Update plugin to {v}?',
         cancel: 'Cancel',
-        confirm: 'Update',
-        updating: 'Updating…',
-        updateFailed: 'Update failed',
-        updateDone: 'Updated, reloading',
         absUsage: '{a}/{b} used · {c} left',
         sparkTip: '{range} · peak {peak} tokens · {calls} calls',
         planTipSuffix: '. Current tier: ',
@@ -158,34 +137,30 @@ window.__ModuleLoader__.load({
         teamName: 'GLM Team',
         segCredit: 'Credit',
         segQuota: 'Quota',
-        restartHint: 'restart DSH',
-        restartTitle: 'Host half updated — restart DSH to apply',
-        pageStaleHint: 'page outdated',
-        pageStaleTitle: 'Host half is newer — refresh the page',
-        alreadyLatest: 'Up to date',
-        updateRestart: 'Updated — restart DSH',
         cfgSiteLabel: 'API site',
         cfgSiteCn: 'China (bigmodel.cn)',
         cfgSiteZai: 'Global (z.ai)',
         cfgSiteCustom: 'Custom',
         cfgEndpoint: 'Site URL',
         cfgApiKeyRef: 'Credential reference',
-        cfgApiKeyRefHint: 'Match the reference written on the Models page; empty tries ZAI_CODING_CN_API_KEY then ZAI_API_KEY',
-        cfgSelfUpdate: 'Check for and apply updates',
+        cfgApiKeyRefHint: 'Match the GLM provider’s credential reference on the Models page. When empty, saving tests ZAI_CODING_CN_API_KEY, ZAI_API_KEY, then Models-page references whose API URL is on the current site, and keeps the first that works',
+        cfgApiKeyRefDefault: 'Leave empty to pick on save',
+        cfgApiKeyRefCustom: 'Type a name…',
+        cfgApiKeyRefPick: 'Pick from Models-page references',
+        cfgRefUnconfigured: 'not configured',
         cfgEditionLabel: 'Plan type',
         cfgPersonal: 'Personal',
         cfgTeam: 'Team',
-        cfgPersonalHint: 'Personal plans use the credential reference from the Models page; nothing else to set',
+        cfgPersonalHint: 'Personal plans have no extra fields',
         cfgOrgId: 'Organization ID',
         cfgProjId: 'Project ID',
-        cfgTeamHint: 'Organization and project IDs of a team Coding Plan; filling both enables team mode',
+        cfgTeamHint: 'Both are required for team plans',
         cfgAdvanced: 'Advanced',
         cfgApiKey: 'Inline API key',
-        cfgApiKeyHint: 'Not recommended; prefer the credential reference. Leave blank to keep',
+        cfgApiKeyHint: 'Not recommended, prefer the credential reference. Leave blank to keep the saved key',
         cfgApiKeySet: 'Configured',
         cfgApiKeyUnset: 'Not set',
         cfgApiKeyClear: 'Remove saved key',
-        cfgRegistry: 'Update-check registry',
         cfgMinInterval: 'Minimum request interval (s)',
         cfgMinIntervalHint: 'Empty uses 60; values under 30 are treated as 30',
         cfgInvalidUrl: 'Must be an http(s) URL',
@@ -199,30 +174,35 @@ window.__ModuleLoader__.load({
       },
     };
 
-    // 插件页「配置」入口的 slots key = `<package name>#<row id>`,两者必须与
-    // package.json / cordis.patch.yml 一致(浏览器包读不到这两个文件)。
+    // 插件页「设置」tab 的配置表单注册在 plugins.bundle.config,key 为包名,
+    // 必须与 package.json 的 name 一致(浏览器包读不到清单文件)。
     const PACKAGE_NAME = 'dsh-glm-quota-dock';
-    const ROW_ID = 'glm-quota-dock';
     const SITE_CN = 'https://open.bigmodel.cn';
     const SITE_ZAI = 'https://api.z.ai';
     const URL_RE = /^https?:\/\/\S+$/i;
     // 表单维护的键(与 Host 的 CONFIG_KEYS 对齐,apiKey 单独处理)
-    const CONFIG_KEYS = ['endpoint', 'apiKeyRef', 'organizationId', 'projectId', 'registry', 'minIntervalSec', 'enableSelfUpdate'];
+    const CONFIG_KEYS = ['endpoint', 'apiKeyRef', 'organizationId', 'projectId', 'minIntervalSec'];
 
     // 插件页「配置」表单的少量布局样式;控件自身样式由 primitives 提供
     const CONFIG_CSS = [
       ".glmq-cfg{display:flex;flex-direction:column;gap:14px}",
-      ".glmq-cfg-switch{display:flex;align-items:center;justify-content:space-between;gap:12px;color:var(--dsw-alias-label-primary);font-size:13px}",
       ".glmq-cfg-hint{margin:-6px 0 0;font-size:12px;color:var(--dsw-alias-label-secondary)}",
+      ".glmq-cfg-field{display:flex;flex-direction:column;gap:6px}",
+      ".glmq-cfg-field>label{display:block;font-size:13px;color:var(--dsw-alias-label-primary)}",
+      ".glmq-cfg-field>button.glmq-cfg-select{justify-content:space-between;width:100%;height:34px;min-height:0;padding:0 12px;font-size:13px;font-weight:400;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-3);border:1px solid var(--dsw-alias-border-l2);border-radius:10px}",
+      ".glmq-cfg-field>button.glmq-cfg-select:hover{border-color:var(--dsw-alias-label-tertiary)}",
+      ".glmq-cfg-field>button.glmq-cfg-select[aria-expanded=true]{border-color:var(--dsw-alias-label-secondary)}",
+      ".glmq-cfg-field>button.glmq-cfg-select>svg{flex:none;width:14px;height:14px;color:var(--dsw-alias-label-tertiary)}",
+      ".glmq-cfg-field>button.glmq-cfg-select.is-placeholder{color:var(--dsw-alias-label-tertiary)}",
+      ".glmq-cfg-inline-action{align-self:flex-start;font-size:12px}",
       ".glmq-cfg-advanced{border-top:0.5px solid var(--dsw-alias-border-l1);padding-top:10px}",
       ".glmq-cfg-advanced>summary{cursor:pointer;font-size:12.5px;color:var(--dsw-alias-label-secondary);list-style:none;display:inline-flex;align-items:center;gap:6px}",
       ".glmq-cfg-advanced>summary::-webkit-details-marker{display:none}",
       ".glmq-cfg-advanced>summary::before{content:'▸';display:inline-block;transition:transform .15s ease;color:var(--dsw-alias-label-tertiary)}",
       ".glmq-cfg-advanced[open]>summary::before{transform:rotate(90deg)}",
       ".glmq-cfg-advanced-body{display:flex;flex-direction:column;gap:14px;margin-top:12px}",
-      ".glmq-cfg-error{margin:0;font-size:12px;color:var(--dsw-alias-state-error-primary)}",
+      ".glmq-cfg-error{margin:-8px 0 0;font-size:12px;color:var(--dsw-alias-state-error-primary)}",
       ".glmq-cfg-status{margin:0;font-size:12.5px;color:var(--dsw-alias-label-secondary)}",
-      ".glmq-cfg-summary{font-size:12.5px;color:var(--dsw-alias-label-secondary)}",
       "@media (prefers-reduced-motion:reduce){.glmq-cfg-advanced>summary::before{transition:none}}",
     ].join("");
 
@@ -268,20 +248,9 @@ window.__ModuleLoader__.load({
       ".glmq-panel-foot{display:flex;align-items:center;gap:6px;white-space:nowrap;border-top:0.5px solid var(--dsw-alias-border-l1);padding-top:10px;font-size:10.5px;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}",
       ".glmq-panel-foot>span:first-child{min-width:0;overflow:hidden;text-overflow:ellipsis}",
       ".glmq-ver{flex:none;color:var(--dsw-alias-label-tertiary)}",
-      ".glmq-ver-stale{flex:none;color:var(--dsw-alias-state-warn-primary);cursor:help}",
-      ".glmq-upd{flex:none;border:none;background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 12%,transparent);padding:1px 8px;border-radius:999px;font:inherit;font-size:10px;font-weight:600;color:var(--dsw-alias-state-success-primary);cursor:pointer;text-decoration:none}",
-      ".glmq-upd:hover{background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 22%,transparent)}",
-      ".glmq-upd-busy{opacity:.6;pointer-events:none}",
-      ".glmq-upd-fail{color:var(--dsw-alias-state-warn-primary);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 12%,transparent)}",
-      ".glmq-upd-wrap{position:relative;flex:none;display:inline-flex}",
-      ".glmq-confirm{position:absolute;bottom:calc(100% + 10px);right:0;z-index:40;width:216px;box-sizing:border-box;background:var(--dsw-alias-bg-overlay);border:0.5px solid var(--dsw-alias-border-l1);border-radius:11px;box-shadow:0 4px 16px rgba(0,0,0,.10),0 12px 40px rgba(0,0,0,.12);padding:11px 12px;text-align:left;white-space:normal}",
-      ".glmq-confirm-text{font-size:11.5px;color:var(--dsw-alias-label-primary);line-height:1.5}",
-      ".glmq-confirm-actions{display:flex;justify-content:flex-end;gap:6px;margin-top:9px}",
       ".glmq-btn{border:none;border-radius:8px;padding:3px 10px;font:inherit;font-size:11px;font-weight:600;cursor:pointer}",
       ".glmq-btn-ghost{background:0 0;color:var(--dsw-alias-label-secondary)}",
       ".glmq-btn-ghost:hover{background:var(--dsw-alias-interactive-bg-hover)}",
-      ".glmq-btn-go{background:var(--dsw-alias-state-success-primary);color:var(--dsw-alias-label-on-accent,#fff)}",
-      ".glmq-btn-go:hover{filter:brightness(1.08)}",
       ".glmq-seg{display:inline-flex;align-items:center;gap:3px}",
       ".glmq-seg-label{color:var(--dsw-alias-label-secondary)}",
       ".glmq-sep{margin:0 4px;color:var(--dsw-alias-separator-primary,var(--dsw-alias-label-tertiary))}",
@@ -358,28 +327,6 @@ window.__ModuleLoader__.load({
       } catch {
         return String(n);
       }
-    }
-
-    /** 宽松 semver 解析:x.y.z(缺省补 0)+ 可选预发布标签。 */
-    function parseVersion(value) {
-      const match = String(value == null ? '' : value).trim().replace(/^v/i, '')
-        .match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/);
-      if (!match) return null;
-      return { nums: [Number(match[1] || 0), Number(match[2] || 0), Number(match[3] || 0)], pre: match[4] || '' };
-    }
-
-    /** 版本比较:-1 / 0 / 1;预发布 < 同号正式版(不再把 '3-beta' 当 3 处理)。 */
-    function compareVersions(a, b) {
-      const left = parseVersion(a);
-      const right = parseVersion(b);
-      if (!left || !right) return 0;
-      for (let i = 0; i < 3; i += 1) {
-        if (left.nums[i] !== right.nums[i]) return left.nums[i] > right.nums[i] ? 1 : -1;
-      }
-      if (left.pre === right.pre) return 0;
-      if (!left.pre) return 1;
-      if (!right.pre) return -1;
-      return left.pre > right.pre ? 1 : -1;
     }
 
     function resetInfo(nextResetTime, t) {
@@ -621,81 +568,6 @@ window.__ModuleLoader__.load({
       // choice lives for the page session only, every fresh load collapses again
       const [usageOpen, setUsageOpen] = React.useState(false);
       const rootRef = React.useRef(null);
-      // quiet update check: interval comes from the Host config (payload.client),
-      // shared module cache; cooldown is set only on SUCCESS so an offline
-      // session retries on the next mount instead of white-waiting an hour
-      const [latestVer, setLatestVer] = React.useState(updateCheck.latest);
-      const clientCfg = state.client && typeof state.client === 'object' ? state.client : null;
-      // primitive dep: a fresh payload object every poll must not tear the effect down
-      const updateCheckMs = Number(clientCfg?.updateCheckMs) || UPDATE_CHECK_MS;
-      React.useEffect(() => {
-        let alive = true;
-        if (Date.now() - updateCheck.at < updateCheckMs) return undefined;
-        // 版本查询走 Host:与 pnpm 安装同源(镜像/代理/鉴权一致),浏览器不再直连 registry
-        fetch('/api/glm-quota/version', {
-          headers: { accept: 'application/json' },
-          // Host 侧可能要起一次 pnpm 查询(最长 ~20s),给它留足时间但不无限等待
-          signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(45_000) : undefined,
-        })
-          .then((res) => (res.ok ? res.json() : null))
-          .then((json) => {
-            const v = json && json.ok && typeof json.version === 'string' ? json.version : null;
-            if (alive && v) {
-              updateCheck.at = Date.now(); // success only: failures retry next mount
-              updateCheck.latest = v;
-              setLatestVer(v);
-            }
-          })
-          .catch(() => { /* offline / blocked: footer stays version-only */ });
-        return () => { alive = false; };
-      }, [updateCheckMs]);
-      const selfUpdateEnabled = clientCfg ? clientCfg.enableSelfUpdate !== false : true;
-      const hasUpdate = selfUpdateEnabled && latestVer && compareVersions(latestVer, PLUGIN_VERSION) > 0;
-      // Host 半部版本由 Host 下发:与页面(Client 半部)不一致时明确提示——
-      // host 旧 = 自更新后还没重启 DSH;页面旧 = 只重启了 DSH 没刷新页面
-      const hostVersion = clientCfg && typeof clientCfg.version === 'string' && clientCfg.version ? clientCfg.version : null;
-      const versionSkew = hostVersion ? compareVersions(hostVersion, PLUGIN_VERSION) : 0;
-      const pendingRestart = versionSkew < 0;
-      const pendingRefresh = versionSkew > 0;
-      const [updatePhase, setUpdatePhase] = React.useState('idle');
-      const [confirmOpen, setConfirmOpen] = React.useState(false);
-      const updWrapRef = React.useRef(null);
-      React.useEffect(() => {
-        if (!confirmOpen) return undefined;
-        const onKey = (event) => { if (event.key === 'Escape') setConfirmOpen(false); };
-        const onDown = (event) => {
-          if (updWrapRef.current && !updWrapRef.current.contains(event.target)) setConfirmOpen(false);
-        };
-        document.addEventListener('keydown', onKey);
-        document.addEventListener('pointerdown', onDown);
-        return () => {
-          document.removeEventListener('keydown', onKey);
-          document.removeEventListener('pointerdown', onDown);
-        };
-      }, [confirmOpen]);
-      const startUpdate = () => {
-        if (updatePhase === 'running' || updatePhase === 'done' || updatePhase === 'restart' || updatePhase === 'current') return;
-        setUpdatePhase('running');
-        fetch('/api/glm-quota/update', { method: 'POST' })
-          .then((res) => res.json())
-          .then((json) => {
-            if (!json || !json.ok) {
-              setUpdatePhase('failed');
-              return;
-            }
-            if (json.version && json.version === PLUGIN_VERSION && json.restartRequired !== true) {
-              // 装到的就是当前运行版本:没有变化,提示"已是最新"而不是盲目刷新
-              updateCheck.latest = json.version;
-              setLatestVer(json.version);
-              setUpdatePhase('current');
-              return;
-            }
-            // Host 半部文件已换新,但进程里还是旧代码:重启后才生效,先刷新页面加载新 Client 半部
-            setUpdatePhase(json.restartRequired === true ? 'restart' : 'done');
-            setTimeout(() => window.location.reload(), 1500);
-          })
-          .catch(() => setUpdatePhase('failed'));
-      };
 
       React.useEffect(() => {
         if (!open) return undefined;
@@ -882,34 +754,6 @@ window.__ModuleLoader__.load({
                 // stale 时把 Host 带回来的 lastError 挂到 title 上:看得见"过期",也查得到原因
                 h('span', { title: state.lastError ? String(state.lastError) : (state.modelUsageError ? String(state.modelUsageError) : undefined) }, cached),
                 h('span', { className: 'glmq-spacer' }),
-                pendingRestart
-                  ? h('span', { key: 'restart', className: 'glmq-ver-stale', title: t('restartTitle') }, t('restartHint'))
-                  : pendingRefresh
-                    ? h('span', { key: 'refresh', className: 'glmq-ver-stale', title: t('pageStaleTitle') }, t('pageStaleHint'))
-                    : null,
-                (hasUpdate || updatePhase === 'current')
-                  ? h('span', { key: 'upd', className: 'glmq-upd-wrap', ref: updWrapRef },
-                    h('button', {
-                      className: 'glmq-upd' + (updatePhase === 'running' ? ' glmq-upd-busy' : '') + (updatePhase === 'failed' ? ' glmq-upd-fail' : ''),
-                      title: updatePhase === 'failed'
-                        ? String(t('updateFailed'))
-                        : `v${PLUGIN_VERSION} → v${latestVer}`,
-                      onClick: () => { if (updatePhase === 'idle' || updatePhase === 'failed') setConfirmOpen(true); },
-                    }, updatePhase === 'running' ? t('updating')
-                      : updatePhase === 'restart' ? t('updateRestart')
-                      : updatePhase === 'current' ? t('alreadyLatest')
-                      : updatePhase === 'done' ? t('updateDone')
-                      : updatePhase === 'failed' ? t('updateFailed')
-                      : t('newVersion')),
-                    confirmOpen && updatePhase !== 'running' && updatePhase !== 'done' && updatePhase !== 'restart' && updatePhase !== 'current'
-                      ? h('div', { className: 'glmq-confirm', role: 'dialog', 'aria-label': t('confirmUpdate') },
-                        h('div', { className: 'glmq-confirm-text' },
-                          String(t('confirmUpdate') || 'Update to {v}?').replace('{v}', 'v' + latestVer)),
-                        h('div', { className: 'glmq-confirm-actions' },
-                          h('button', { className: 'glmq-btn glmq-btn-ghost', onClick: () => setConfirmOpen(false) }, t('cancel')),
-                          h('button', { className: 'glmq-btn glmq-btn-go', onClick: () => { setConfirmOpen(false); startUpdate(); } }, t('confirm'))))
-                      : null)
-                  : null,
                 h('span', { key: 'ver', className: 'glmq-ver', title: `dsh-glm-quota-dock v${PLUGIN_VERSION}` }, 'v' + PLUGIN_VERSION));
             })()
             : null));
@@ -922,9 +766,7 @@ window.__ModuleLoader__.load({
         apiKeyRef: String(cfg?.apiKeyRef || ''),
         organizationId: String(cfg?.organizationId || ''),
         projectId: String(cfg?.projectId || ''),
-        registry: String(cfg?.registry || ''),
         minIntervalSec: cfg?.minIntervalSec === null || cfg?.minIntervalSec === undefined ? '' : String(cfg.minIntervalSec),
-        enableSelfUpdate: cfg?.enableSelfUpdate !== false,
       };
     }
 
@@ -938,17 +780,22 @@ window.__ModuleLoader__.load({
       return endpoint === SITE_ZAI ? 'zai' : 'custom';
     }
 
-    /** 草稿 → { set, unset }:清空的字段走 unset,其余去首尾空格后 set。 */
-    function configPlan(base, draft) {
+    /**
+     * 草稿与当前分段选择 → { set, unset }:个人版时两个团队字段、国内站时 endpoint
+     * 一律走 unset(回到默认),其余按草稿,清空走 unset、非空去首尾空格后 set。
+     * 切换分段控件只改选择不动草稿,所以来回切换不会丢用户已填的内容。
+     */
+    function configPlan(base, draft, choice) {
       const set = {};
       const unset = [];
       const baseDraft = configDraft(base);
+      const planned = (key) => {
+        if (key === 'organizationId' || key === 'projectId') return choice.edition === 'personal' ? '' : draft[key];
+        if (key === 'endpoint') return choice.site === 'cn' ? '' : choice.site === 'zai' ? SITE_ZAI : draft[key];
+        return draft[key];
+      };
       for (const key of CONFIG_KEYS) {
-        if (key === 'enableSelfUpdate') {
-          if (draft.enableSelfUpdate !== baseDraft.enableSelfUpdate) set.enableSelfUpdate = draft.enableSelfUpdate;
-          continue;
-        }
-        const next = String(draft[key]).trim();
+        const next = String(planned(key)).trim();
         if (next === baseDraft[key].trim()) continue;
         if (next === '') unset.push(key);
         else set[key] = key === 'minIntervalSec' ? Number(next) : next;
@@ -956,22 +803,26 @@ window.__ModuleLoader__.load({
       return { set, unset };
     }
 
-    /** 校验草稿,返回 { field: message },空对象即合法。 */
-    function validateDraft(draft, t) {
+    /** 校验草稿,返回 { field: message },空对象即合法;endpoint 只在选了「自定义」时才参与保存,所以也只在那时校验。 */
+    function validateDraft(draft, site, t) {
       const problems = {};
-      if (draft.endpoint.trim() !== '' && !URL_RE.test(draft.endpoint.trim())) problems.endpoint = t('cfgInvalidUrl');
-      if (draft.registry.trim() !== '' && !URL_RE.test(draft.registry.trim())) problems.registry = t('cfgInvalidUrl');
+      if (site === 'custom' && draft.endpoint.trim() !== '' && !URL_RE.test(draft.endpoint.trim())) problems.endpoint = t('cfgInvalidUrl');
       if (String(draft.minIntervalSec).trim() !== '' && !(Number(draft.minIntervalSec) >= 1)) problems.minIntervalSec = t('cfgInvalidInterval');
       return problems;
     }
 
-    /** 插件页「配置」:summary 视图给页面一行摘要,page 视图是带保存的表单。 */
-    function RowConfigEntry({ view, t }) {
+    /** 插件详情页「设置」tab 里的配置表单(plugins.bundle.config 只以 page 视图渲染)。 */
+    function BundleConfigEntry({ t }) {
       useLocaleId('en'); // 跟随会话内语言切换重渲染
       const [state, setState] = React.useState({ phase: 'loading', writable: false, base: null, error: '' });
       const [draft, setDraft] = React.useState(null);
       const [edition, setEdition] = React.useState('personal');
       const [site, setSite] = React.useState('cn');
+      // 凭据引用下拉:refs 来自模型页配置,refMode 决定显示下拉还是手动输入框
+      const [refs, setRefs] = React.useState([]);
+      const [refMode, setRefMode] = React.useState('pick');
+      const [refOpen, setRefOpen] = React.useState(false);
+      const refButton = React.useRef(null);
       const [apiKeyText, setApiKeyText] = React.useState('');
       const [clearApiKey, setClearApiKey] = React.useState(false);
       const [saving, setSaving] = React.useState(false);
@@ -980,12 +831,17 @@ window.__ModuleLoader__.load({
       const alive = React.useRef(true);
       React.useEffect(() => () => { alive.current = false; }, []);
 
-      const adopt = React.useCallback((cfg, writable) => {
+      const adopt = React.useCallback((cfg, writable, apiKeyRefs) => {
         if (!alive.current) return;
         setState({ phase: 'ready', writable, base: cfg, error: '' });
         setDraft(configDraft(cfg));
         setEdition(isTeamPlan(cfg) ? 'team' : 'personal');
         setSite(siteModeOf(cfg));
+        const list = Array.isArray(apiKeyRefs) ? apiKeyRefs : [];
+        setRefs(list);
+        // 已填的引用不在模型页列表里,说明是手动输入的,保持输入框形态
+        setRefMode(cfg.apiKeyRef && !list.some((item) => item.ref === cfg.apiKeyRef) ? 'type' : 'pick');
+        setRefOpen(false);
         setApiKeyText('');
         setClearApiKey(false);
         setFailed(false);
@@ -998,17 +854,22 @@ window.__ModuleLoader__.load({
           if (!res.ok) throw new Error('HTTP ' + res.status);
           const json = await res.json();
           if (!json.ok) throw new Error(json.error || 'load failed');
-          adopt(json.config, Boolean(json.writable));
+          adopt(json.config, Boolean(json.writable), json.apiKeyRefs);
         } catch (error) {
           if (alive.current) setState({ phase: 'error', writable: false, base: null, error: String(error.message || error) });
         }
       }, [adopt]);
       React.useEffect(() => { load(); }, [load]);
 
-      const edit = (key, value) => setDraft((d) => ({ ...d, [key]: value }));
-      const discard = () => adopt(state.base, state.writable);
-      const problems = draft ? validateDraft(draft, t) : {};
-      const plan = draft && state.base ? configPlan(state.base, draft) : { set: {}, unset: [] };
+      // 改动草稿即视为用户在回应上次的失败原因,旧错误不再挂着
+      const edit = (key, value) => {
+        setFailed(false);
+        setSaveError('');
+        setDraft((d) => ({ ...d, [key]: value }));
+      };
+      const discard = () => adopt(state.base, state.writable, refs);
+      const problems = draft ? validateDraft(draft, site, t) : {};
+      const plan = draft && state.base ? configPlan(state.base, draft, { edition, site }) : { set: {}, unset: [] };
       const apiKeyStaged = apiKeyText.trim() !== '';
       const dirty = Boolean(draft) && (Object.keys(plan.set).length > 0 || plan.unset.length > 0 || clearApiKey || apiKeyStaged);
       const invalid = Object.keys(problems).length > 0;
@@ -1029,7 +890,7 @@ window.__ModuleLoader__.load({
           });
           const json = await res.json().catch(() => null);
           if (!res.ok || !json?.ok) throw new Error(json?.error || 'HTTP ' + res.status);
-          adopt(json.config, state.writable);
+          adopt(json.config, state.writable, json.apiKeyRefs ?? state.refs);
         } catch (error) {
           if (alive.current) {
             setFailed(true);
@@ -1040,11 +901,6 @@ window.__ModuleLoader__.load({
         }
       };
 
-      if (view === 'summary') {
-        if (state.phase !== 'ready') return null;
-        const siteLabel = site === 'custom' ? state.base.endpoint : site === 'zai' ? t('cfgSiteZai') : t('cfgSiteCn');
-        return h('span', { className: 'glmq-cfg-summary' }, `${isTeamPlan(state.base) ? t('cfgTeam') : t('cfgPersonal')} · ${siteLabel}`);
-      }
       if (state.phase === 'loading') return h('p', { className: 'glmq-cfg-status', role: 'status' }, t('loading'));
       if (state.phase === 'error' || !draft) {
         return h('p', { className: 'glmq-cfg-status', role: 'status' }, `${t('cfgLoadFailed')}: ${state.error}`);
@@ -1067,29 +923,56 @@ window.__ModuleLoader__.load({
           ],
           onChange: (value) => {
             setSite(value);
-            if (value !== 'custom') edit('endpoint', value === 'zai' ? SITE_ZAI : SITE_CN);
           },
         }),
         site === 'custom'
           ? h(SettingsValueField, { id: 'glmq-cfg-endpoint', label: t('cfgEndpoint'), text: draft.endpoint, placeholder: SITE_CN, onEdit: (text) => edit('endpoint', text), invalid: Boolean(problems.endpoint), invalidLabel: problems.endpoint, disabled: readOnly })
           : null,
-        h(SettingsValueField, { id: 'glmq-cfg-apiref', label: t('cfgApiKeyRef'), text: draft.apiKeyRef, placeholder: 'ZAI_CODING_CN_API_KEY → ZAI_API_KEY', onEdit: (text) => edit('apiKeyRef', text), hint: t('cfgApiKeyRefHint'), disabled: readOnly }),
-        h('div', { className: 'glmq-cfg-switch' },
-          h('span', { id: 'glmq-cfg-selfupdate-label' }, t('cfgSelfUpdate')),
-          h(Switch, { checked: draft.enableSelfUpdate, onChange: (checked) => edit('enableSelfUpdate', checked), label: t('cfgSelfUpdate'), describedBy: 'glmq-cfg-selfupdate-label', disabled: readOnly })),
+        refMode === 'type'
+          ? h(React.Fragment, null,
+            h(SettingsValueField, { id: 'glmq-cfg-apiref', label: t('cfgApiKeyRef'), text: draft.apiKeyRef, placeholder: 'ZAI_CODING_PLAN_API_KEY', onEdit: (text) => edit('apiKeyRef', text), hint: t('cfgApiKeyRefHint'), disabled: readOnly }),
+            refs.length > 0
+              ? h(Button, { size: 'sm', className: 'glmq-cfg-inline-action', onClick: () => setRefMode('pick'), disabled: readOnly }, t('cfgApiKeyRefPick'))
+              : null)
+          : h('div', { className: 'glmq-cfg-field' },
+            h('label', { id: 'glmq-cfg-apiref-label' }, t('cfgApiKeyRef')),
+            h(Button, {
+              ref: refButton,
+              className: draft.apiKeyRef ? 'glmq-cfg-select' : 'glmq-cfg-select is-placeholder',
+              'aria-haspopup': 'menu',
+              'aria-expanded': refOpen,
+              'aria-labelledby': 'glmq-cfg-apiref-label',
+              disabled: readOnly,
+              onClick: () => setRefOpen((v) => !v),
+            }, draft.apiKeyRef || t('cfgApiKeyRefDefault'), h(IconChevronDownOutlineRegular)),
+            h(Menu, {
+              open: refOpen,
+              anchorRef: refButton,
+              portal: true,
+              minWidthFromAnchor: true,
+              selectedId: draft.apiKeyRef,
+              items: [
+                { id: '', label: t('cfgApiKeyRefDefault') },
+                ...refs.map((item) => ({ id: item.ref, label: item.configured ? item.ref : `${item.ref} · ${t('cfgRefUnconfigured')}` })),
+              ],
+              footer: [{ id: '__custom__', label: t('cfgApiKeyRefCustom') }],
+              onSelect: (id) => {
+                setRefOpen(false);
+                if (id === '__custom__') setRefMode('type');
+                else edit('apiKeyRef', id);
+              },
+              onClose: () => setRefOpen(false),
+            }),
+            h('p', { id: 'glmq-cfg-apiref-message', className: 'glmq-cfg-hint' }, t('cfgApiKeyRefHint'))),
         h(SegmentedControl, {
           id: 'glmq-cfg-edition', label: t('cfgEditionLabel'), value: edition, disabled: readOnly,
           options: [
             { value: 'personal', label: t('cfgPersonal') },
             { value: 'team', label: t('cfgTeam') },
           ],
-          // 切回个人版即清掉两个团队字段;切到团队版只展开字段,等用户填写
+          // 切换只改选择不动草稿,保存时个人版让两个团队字段走 unset
           onChange: (value) => {
             setEdition(value);
-            if (value === 'personal') {
-              edit('organizationId', '');
-              edit('projectId', '');
-            }
           },
         }),
         edition === 'personal'
@@ -1097,6 +980,7 @@ window.__ModuleLoader__.load({
           : h(React.Fragment, null,
             h(SettingsValueField, { id: 'glmq-cfg-org', label: t('cfgOrgId'), text: draft.organizationId, placeholder: 'org-…', onEdit: (text) => edit('organizationId', text), disabled: readOnly }),
             h(SettingsValueField, { id: 'glmq-cfg-proj', label: t('cfgProjId'), text: draft.projectId, placeholder: 'proj_…', onEdit: (text) => edit('projectId', text), hint: t('cfgTeamHint'), disabled: readOnly })),
+        saveError ? h('p', { className: 'glmq-cfg-error', role: 'alert' }, saveError) : null,
         h('details', { className: 'glmq-cfg-advanced' },
           h('summary', null, t('cfgAdvanced')),
           h('div', { className: 'glmq-cfg-advanced-body' },
@@ -1104,9 +988,7 @@ window.__ModuleLoader__.load({
             state.base.hasApiKey
               ? h('button', { type: 'button', className: 'glmq-btn glmq-btn-ghost', onClick: () => setClearApiKey(!clearApiKey) }, clearApiKey ? t('cancel') : t('cfgApiKeyClear'))
               : null,
-            h(SettingsValueField, { id: 'glmq-cfg-registry', label: t('cfgRegistry'), text: draft.registry, placeholder: 'https://registry.npmjs.org', onEdit: (text) => edit('registry', text), invalid: Boolean(problems.registry), invalidLabel: problems.registry, disabled: readOnly }),
-            h(SettingsValueField, { id: 'glmq-cfg-interval', label: t('cfgMinInterval'), text: draft.minIntervalSec, placeholder: '60', numeric: true, onEdit: (text) => edit('minIntervalSec', text), invalid: Boolean(problems.minIntervalSec), invalidLabel: problems.minIntervalSec, hint: t('cfgMinIntervalHint'), disabled: readOnly }))),
-        saveError ? h('p', { className: 'glmq-cfg-error', role: 'alert' }, saveError) : null));
+            h(SettingsValueField, { id: 'glmq-cfg-interval', label: t('cfgMinInterval'), text: draft.minIntervalSec, placeholder: '60', numeric: true, onEdit: (text) => edit('minIntervalSec', text), invalid: Boolean(problems.minIntervalSec), invalidLabel: problems.minIntervalSec, hint: t('cfgMinIntervalHint'), disabled: readOnly })))));
     }
 
     return {
@@ -1153,11 +1035,11 @@ window.__ModuleLoader__.load({
           order: 1,
         }, (props) => h(QuotaWidget, { ...props, t, loc: localeHub.id })));
 
-        // 插件页该行的「配置」按钮:summary 视图是页面描述处的一行摘要,page 视图是表单
-        ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
-          name: 'plugins.row.config',
-          key: `${PACKAGE_NAME}#${ROW_ID}`,
-        }, (props) => h(RowConfigEntry, { ...props, t })));
+        // 插件详情页「设置」tab 顶部:包自身的配置表单
+        ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+          name: 'plugins.bundle.config',
+          key: PACKAGE_NAME,
+        }, (props) => h(BundleConfigEntry, { ...props, t })));
       },
     };
   },

@@ -1,9 +1,7 @@
 // GLM 额度 dock 插件的 Host 半部(进程内 Harness 插件)。
 //
-// 注册三个经 /api 信任栅栏与浏览器鉴权后的路由:
+// 注册以下经 /api 信任栅栏与浏览器鉴权后的路由:
 //   GET  /api/glm-quota          缓存的额度数据(client 轮询)
-//   GET  /api/glm-quota/version  最新发布版本(走 pnpm/npm 同源的 registry 配置)
-//   POST /api/glm-quota/update   在本 profile 内执行 pnpm 自更新
 //   GET  /api/glm-quota/config   当前配置快照(插件页「配置」表单读取,不回显 apiKey)
 //   POST /api/glm-quota/config   以 set/unset 提交改动,经 configEditor 写回并重载
 //
@@ -22,20 +20,10 @@
 // 否则返回 {"code":500,"msg":"当前用户不存在coding plan"}。配置
 // organizationId + projectId 即启用团队模式(见 README「团队版 Coding Plan」)。
 
-import { execFile as execFileCb } from "node:child_process";
-import { promisify } from "node:util";
-import { fileURLToPath } from "node:url";
-import path from "node:path";
-import os from "node:os";
-import fs from "node:fs/promises";
-import fsSync from "node:fs";
 import Schema from "@deepseek-ai/schemastery";
-
-const run = promisify(execFileCb);
 
 const DEFAULT_REFS = ["ZAI_CODING_CN_API_KEY", "ZAI_API_KEY"];
 const DEFAULT_ENDPOINT = "https://open.bigmodel.cn";
-const DEFAULT_REGISTRY = "https://registry.npmjs.org";
 const QUOTA_PATH = "/api/monitor/usage/quota/limit";
 const MODEL_USAGE_PATH = "/api/monitor/usage/model-usage";
 const MIN_INTERVAL_MS = 30_000;
@@ -43,16 +31,10 @@ const DEFAULT_INTERVAL_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 20_000;
 // 手动强制刷新的最短间隔:连点刷新不再逐个打上游
 const FORCE_MIN_INTERVAL_MS = 5_000;
-// 版本查询缓存:一小时一次的客户端检查不必每次都起 pnpm
-const VERSION_CACHE_MS = 10 * 60_000;
-const VERSION_TIMEOUT_MS = 20_000;
-const NPM_PACKAGE = "dsh-glm-quota-dock";
-const UPDATE_TIMEOUT_MS = 180_000;
 
 // 客户端轮询参数(随 payload 下发,避免 client 侧再硬编码一套周期)。
 const CLIENT_IDLE_AFTER_MS = 5 * 60_000;
 const CLIENT_IDLE_POLL_MS = 5 * 60_000;
-const CLIENT_UPDATE_CHECK_MS = 60 * 60_000;
 
 /**
  * 配置 schema(官方要求 Host 插件导出 Schemastery schema):加载时校验类型,并让
@@ -60,17 +42,15 @@ const CLIENT_UPDATE_CHECK_MS = 60 * 60_000;
  * 仍由 DEFAULT_ENDPOINT 等常量在使用处兜底,保证只有一处真源。
  */
 export const Config = Schema.object({
-  endpoint: Schema.string().pattern(/^https?:\/\/\S+$/i).description("上游 API 地址,留空用 https://open.bigmodel.cn;全球站用户改为 https://api.z.ai"),
-  minIntervalSec: Schema.number().min(1).description("上游最小请求间隔(秒),留空用 60,下限 30"),
-  apiKeyRef: Schema.string().description("凭据引用名,与模型页写入的引用一致;留空时依次尝试 ZAI_CODING_CN_API_KEY、ZAI_API_KEY"),
-  apiKey: Schema.string().role("secret").description("直接内联 key,不推荐,优先用凭据引用"),
-  organizationId: Schema.string().description("团队版组织 ID(org- 开头),与 projectId 同时配置即启用团队模式"),
-  projectId: Schema.string().description("团队版项目 ID(proj_ 开头)"),
-  registry: Schema.string().pattern(/^https?:\/\/\S+$/i).description("「可更新」检查用的 registry,留空读 npm 配置"),
-  enableSelfUpdate: Schema.boolean().description("设为 false 关闭面板「可更新」入口与 Host 自更新接口"),
+  endpoint: Schema.string().pattern(/^https?:\/\/\S+$/i).description("上游 API 地址，留空用 https://open.bigmodel.cn，全球站用户改为 https://api.z.ai"),
+  minIntervalSec: Schema.number().min(1).description("上游最小请求间隔（秒），留空用 60，下限 30"),
+  apiKeyRef: Schema.string().description("凭据引用名，与模型页里 GLM 供应商的一致。留空则保存时依次测试 ZAI_CODING_CN_API_KEY、ZAI_API_KEY 和模型页里 API 地址属于当前站点的引用，采用第一个能调通的"),
+  apiKey: Schema.string().role("secret").description("直接内联 key，不推荐，优先用凭据引用名"),
+  organizationId: Schema.string().description("团队版组织 ID（org- 开头），与 projectId 同时配置即启用团队模式"),
+  projectId: Schema.string().description("团队版项目 ID（proj_ 开头）"),
 });
 
-const CONFIG_KEYS = ["endpoint", "minIntervalSec", "apiKeyRef", "apiKey", "organizationId", "projectId", "registry", "enableSelfUpdate"];
+const CONFIG_KEYS = ["endpoint", "minIntervalSec", "apiKeyRef", "apiKey", "organizationId", "projectId"];
 
 /** 声明依赖顺序:排在这些服务之后激活,保证 ctx.get 一定能取到。 */
 export const inject = ["connection", "credentials"];
@@ -80,10 +60,6 @@ let cached = null;
 let inflight = null;
 /** 上一次强制刷新打上游的时刻(节流用) */
 let lastForceAt = 0;
-/** 版本查询结果缓存:{ at, value } */
-let versionCache = null;
-/** 本进程实际加载的包版本(用于判断自更新是否已越过运行中的 Host 半部) */
-let runningVersionCache;
 
 function fail(message) {
   return new Error(`glm-quota-dock: ${message}`);
@@ -94,7 +70,58 @@ function errorMessage(error) {
   return String(error);
 }
 
-// 解析上游鉴权 key:优先 config.apiKey,否则从凭据服务按引用名解析。
+function endpointBase(config) {
+  const raw = typeof config?.endpoint === "string" ? config.endpoint.trim() : "";
+  return (raw.length > 0 ? raw : DEFAULT_ENDPOINT).replace(/\/+$/, "");
+}
+
+/** URL 的协议 + 主机(端口省略时按协议默认),用于判断 provider 与当前站点是否同源。 */
+function originOf(url) {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * 模型页(dsh-llm-pi-ai)各 provider 的凭据引用与 API 地址。凭据服务的引用空间没有
+ * 枚举接口(配置界面靠各插件 schema 得知引用),所以只能从模型页配置里收集。
+ * 返回 [{ ref, baseURL }],按引用名去重。
+ */
+function modelPageProviders(ctx) {
+  const editor = ctx.get("configEditor");
+  const byRef = new Map();
+  if (typeof editor?.configuration === "function") {
+    for (const row of editor.configuration()) {
+      const providers = { ...(row.inherited?.providers ?? {}), ...(row.override?.providers ?? {}) };
+      for (const provider of Object.values(providers)) {
+        const ref = typeof provider?.apiKeyEnv === "string" ? provider.apiKeyEnv.trim() : "";
+        if (ref !== "" && !byRef.has(ref)) {
+          byRef.set(ref, typeof provider?.baseURL === "string" ? provider.baseURL.trim() : "");
+        }
+      }
+    }
+  }
+  return [...byRef].map(([ref, baseURL]) => ({ ref, baseURL }));
+}
+
+/**
+ * 凭据引用的尝试顺序:内联 key 不走引用;显式引用只试它自己;留空时先试两个默认
+ * 名字,再试模型页里 API 地址与当前站点同域的 provider 引用(按字母序)。非同源的
+ * provider 是别的服务商的 key,不该发给 GLM 上游,所以不进候选。
+ */
+function candidateRefs(config, providers) {
+  const explicit = typeof config?.apiKeyRef === "string" ? config.apiKeyRef.trim() : "";
+  if (explicit) return [explicit];
+  const sameOrigin = providers
+    .filter((item) => item.baseURL !== "" && originOf(item.baseURL) === originOf(endpointBase(config)))
+    .map((item) => item.ref)
+    .sort((a, b) => a.localeCompare(b));
+  return [...new Set([...DEFAULT_REFS, ...sameOrigin])];
+}
+
+// 解析上游鉴权 key:优先 config.apiKey,否则按候选引用依次从凭据服务解析。
 async function resolveKey(ctx, config) {
   const literal = typeof config?.apiKey === "string" ? config.apiKey.trim() : "";
   if (literal.length > 0) return literal;
@@ -102,21 +129,54 @@ async function resolveKey(ctx, config) {
   if (!credentials || typeof credentials.resolve !== "function") {
     throw fail("credentials service is unavailable");
   }
-  const explicit = typeof config?.apiKeyRef === "string" && config.apiKeyRef.trim().length > 0
-    ? config.apiKeyRef.trim()
-    : "";
-  const refs = explicit ? [explicit] : DEFAULT_REFS;
+  const refs = candidateRefs(config, modelPageProviders(ctx));
   for (const ref of refs) {
     const resolved = await credentials.resolve(ref);
     const value = typeof resolved?.value === "string" ? resolved.value.trim() : "";
     if (value.length > 0) return value;
   }
-  throw fail(`credential "${refs.join('" / "')}" is not configured (set it on the web Models page or via config.apiKey)`);
+  throw fail(`凭据 ${refs.join("、")} 均未配置，请在插件配置里填写凭据引用名或内联 API Key`);
 }
 
-function endpointBase(config) {
-  const raw = typeof config?.endpoint === "string" ? config.endpoint.trim() : "";
-  return (raw.length > 0 ? raw : DEFAULT_ENDPOINT).replace(/\/+$/, "");
+// 改动这些字段才需要保存前探测:它们决定上游地址与鉴权,其余字段与能否取数无关
+const PROBE_KEYS = new Set(["apiKey", "apiKeyRef", "endpoint", "organizationId", "projectId"]);
+
+/**
+ * 保存前用合并后的配置真打一次额度接口,确认能取到数据再落盘。
+ * 内联 key 直接测;引用按 candidateRefs 的顺序逐个真打,取第一个有效的。
+ * 返回 { ok: true, ref }:ref 是实际有效的引用名(内联 key 时为 null);
+ * 失败返回 { ok: false, error },逐条列出试过的引用与原因。
+ */
+async function probeQuota(ctx, config) {
+  const credentials = ctx.get("credentials");
+  if (!credentials || typeof credentials.resolve !== "function") {
+  return { ok: false, error: "凭据服务不可用，无法验证" };
+  }
+  const literal = typeof config?.apiKey === "string" ? config.apiKey.trim() : "";
+  const candidates = literal
+    ? [{ ref: null, value: literal }]
+    : candidateRefs(config, modelPageProviders(ctx)).map((ref) => ({ ref, value: null }));
+  const base = endpointBase(config);
+  const team = teamContext(config);
+  const url = team ? `${base}${QUOTA_PATH}?type=2` : base + QUOTA_PATH;
+  const failures = [];
+  for (const candidate of candidates) {
+    if (candidate.value === null) {
+      const resolved = await credentials.resolve(candidate.ref);
+      candidate.value = typeof resolved?.value === "string" ? resolved.value.trim() : "";
+      if (candidate.value === "") {
+        failures.push(`${candidate.ref} 未配置`);
+        continue;
+      }
+    }
+    try {
+      await getJson(url, candidate.value, team?.headers);
+      return { ok: true, ref: candidate.ref };
+    } catch (error) {
+        failures.push(`${candidate.ref ?? "内联 Key"}：${errorMessage(error)}`);
+    }
+  }
+  return { ok: false, error: `无法获取额度数据，未保存。${failures.join("，")}` };
 }
 
 /** 与官方 glm-plan-usage 相同的时间窗:昨天同一小时 -> 今天当前小时结束。 */
@@ -142,50 +202,20 @@ async function getJson(url, key, extraHeaders) {
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
   } catch (error) {
-    throw fail(`upstream request failed: ${error && error.cause ? String(error.cause) : String(error)}`);
+    throw fail(`请求上游失败：${error && error.cause ? String(error.cause) : String(error)}`);
   }
-  if (!res.ok) throw fail(`upstream HTTP ${res.status}`);
+  if (!res.ok) throw fail(`上游返回 HTTP ${res.status}`);
   const json = await res.json().catch(() => null);
   if (json && json.code === 200 && json.success !== false) return json;
-  throw fail(`upstream error ${json?.code ?? "?"}: ${json?.msg ?? "unknown"}`);
+  throw fail(`上游返回错误 ${json?.code ?? "?"}：${json?.msg ?? "unknown"}`);
 }
 
-/** 本包安装位置倒推 profile 目录(node_modules/dsh-glm-quota-dock/ → profile)。
- *  仅在 hoisted 布局下成立;防御性校验目标目录确实是 profile(含 dsh.profile)。 */
-function profileDir() {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const dir = path.resolve(here, "..", "..");
-  const manifest = path.join(dir, "package.json");
-  if (fsSync.existsSync(manifest)) {
-    try {
-      if (JSON.parse(fsSync.readFileSync(manifest, "utf8"))?.dsh?.profile) return dir;
-    } catch { /* fall through */ }
-  }
-  throw new Error("cannot locate profile directory (non-hoisted install layout?)");
-}
-
-/** 本进程加载的包版本;读不到时返回 null(不阻塞任何功能)。 */
-function runningVersion() {
-  if (runningVersionCache !== undefined) return runningVersionCache;
-  try {
-    const here = path.dirname(fileURLToPath(import.meta.url));
-    const manifest = JSON.parse(fsSync.readFileSync(path.join(here, "package.json"), "utf8"));
-    runningVersionCache = typeof manifest?.version === "string" ? manifest.version.trim() : null;
-  } catch {
-    runningVersionCache = null;
-  }
-  return runningVersionCache;
-}
-
-/** 客户端轮询参数与能力开关;成功/降级/未配置三条路径都下发,避免错误态丢配置。 */
+/** 客户端轮询参数;成功/降级/未配置三条路径都下发,避免错误态丢配置。 */
 function clientInfo(config) {
   return {
-    version: runningVersion(),
     pollMs: minPollMs(config),
     idleAfterMs: CLIENT_IDLE_AFTER_MS,
     idlePollMs: CLIENT_IDLE_POLL_MS,
-    updateCheckMs: CLIENT_UPDATE_CHECK_MS,
-    enableSelfUpdate: config?.enableSelfUpdate !== false,
   };
 }
 
@@ -306,115 +336,6 @@ function wantsForce(request) {
   }
 }
 
-/** 从 npmrc 文本里取最后一次 registry 配置。 */
-function registryFromNpmrc(file) {
-  try {
-    let found = "";
-    for (const line of fsSync.readFileSync(file, "utf8").split(/\r?\n/)) {
-      const match = line.match(/^\s*registry\s*=\s*(\S+)\s*$/i);
-      if (match) found = match[1];
-    }
-    return found.trim();
-  } catch {
-    return "";
-  }
-}
-
-/** 版本查询用的 registry:config.registry → 环境变量 → profile/.npmrc → ~/.npmrc → 官方 registry。
- *  与 pnpm 安装同源,避免"镜像滞后 → 显示可更新 → 更新 → 版本没变 → 又显示可更新"的回环。 */
-function registryBase(config) {
-  const explicit = typeof config?.registry === "string" ? config.registry.trim() : "";
-  if (explicit) return explicit.replace(/\/+$/, "");
-  const fromEnv = String(process.env.npm_config_registry || process.env.NPM_CONFIG_REGISTRY || "").trim();
-  if (fromEnv) return fromEnv.replace(/\/+$/, "");
-  const files = [path.join(os.homedir(), ".npmrc")];
-  try {
-    files.push(path.join(profileDir(), ".npmrc"));
-  } catch { /* no profile dir: user-level only */ }
-  let found = "";
-  for (const file of files) {
-    const value = registryFromNpmrc(file);
-    if (value) found = value; // profile 级覆盖用户级
-  }
-  return (found || DEFAULT_REGISTRY).replace(/\/+$/, "");
-}
-
-function parseVersionOutput(stdout) {
-  const text = String(stdout ?? "").trim();
-  if (!text) return null;
-  try {
-    const parsed = JSON.parse(text);
-    if (typeof parsed === "string" && parsed.trim()) return parsed.trim();
-    if (Array.isArray(parsed) && typeof parsed[0] === "string") return parsed[0];
-    if (parsed && typeof parsed.version === "string") return parsed.version;
-  } catch { /* not JSON: fall through to a lenient match */ }
-  const match = text.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/);
-  return match ? match[0] : null;
-}
-
-/** 用 pnpm 查最新版:与安装共用 registry/代理/鉴权配置。 */
-async function latestViaPnpm() {
-  let cwd;
-  try {
-    cwd = profileDir();
-  } catch {
-    cwd = os.homedir();
-  }
-  for (const candidate of pnpmCandidates()) {
-    const [cmd, ...rest] = candidate;
-    const args = rest.filter((a) => typeof a === "string");
-    const opts = { cwd, timeout: VERSION_TIMEOUT_MS, windowsHide: true, ...rest.find((a) => a && typeof a === "object") };
-    try {
-      const { stdout } = await run(cmd, [...args, "view", NPM_PACKAGE, "version", "--json"], opts);
-      const version = parseVersionOutput(stdout);
-      if (version) return version;
-    } catch { /* try next candidate */ }
-  }
-  return null;
-}
-
-/** 回退路径:直接问 registry(HTTP 代理环境可能不可达,故只作兜底)。 */
-async function latestViaRegistry(base) {
-  const res = await fetch(`${base}/${NPM_PACKAGE}/latest`, {
-    headers: { accept: "application/json" },
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  if (!res.ok) throw fail(`registry HTTP ${res.status}`);
-  const json = await res.json().catch(() => null);
-  const version = json && typeof json.version === "string" ? json.version.trim() : "";
-  if (!version) throw fail("registry response has no version field");
-  return version;
-}
-
-async function latestVersion(config) {
-  if (versionCache && Date.now() - versionCache.at < VERSION_CACHE_MS) {
-    return { ...versionCache.value, cached: true };
-  }
-  let version = null;
-  let source = "none";
-  let failure = null;
-  const viaPnpm = await latestViaPnpm();
-  if (viaPnpm) {
-    version = viaPnpm;
-    source = "pnpm";
-  } else {
-    const base = registryBase(config);
-    try {
-      version = await latestViaRegistry(base);
-      source = base;
-    } catch (error) {
-      failure = errorMessage(error);
-    }
-  }
-  if (!version) {
-    // 失败不缓存:网络恢复后下一次询问立刻重试
-    return { ok: false, error: failure || "version lookup failed" };
-  }
-  const value = { ok: true, version, source };
-  versionCache = { at: Date.now(), value };
-  return value;
-}
-
 function json(payload, status = 200) {
   return new Response(JSON.stringify(payload), {
     status,
@@ -430,19 +351,49 @@ function configSnapshot(config) {
     out[key] = typeof config?.[key] === "string" ? config[key] : "";
   }
   out.minIntervalSec = Number.isFinite(config?.minIntervalSec) ? config.minIntervalSec : null;
-  out.enableSelfUpdate = config?.enableSelfUpdate !== false;
   out.hasApiKey = typeof config?.apiKey === "string" && config.apiKey.trim().length > 0;
   return out;
 }
 
-function readConfig(ctx, config) {
-  const editor = ctx.get("configEditor");
-  const entry = ctx.fiber?.entry;
-  return json({ ok: true, entry, writable: Boolean(editor && entry !== undefined), config: configSnapshot(config) });
+/**
+ * 下拉用的引用列表:模型页各 provider 填过的凭据引用,附带是否已配置。
+ */
+async function collectApiKeyRefs(ctx) {
+  const credentials = ctx.get("credentials");
+  const providers = modelPageProviders(ctx);
+  const out = [];
+  for (const { ref } of providers) {
+    let configured = false;
+    if (credentials && typeof credentials.describe === "function") {
+      try {
+        configured = Boolean((await credentials.describe(ref))?.configured);
+      } catch {
+        // describe 失败只影响标注,不让整个表单读不到
+        configured = false;
+      }
+    }
+    out.push({ ref, configured });
+  }
+  return out.sort((a, b) => a.ref.localeCompare(b.ref));
 }
 
-/** 把表单提交的 set/unset 合并到当前配置,先过 Config 校验,再交给 configEditor 写回。 */
-async function writeConfig(ctx, body) {
+async function readConfig(ctx, config) {
+  const editor = ctx.get("configEditor");
+  const entry = ctx.fiber?.entry;
+  // entry 是 Loader 的 entry 对象而非字符串,含 ctx/loader 引用,不可 JSON 序列化,不下发
+  return json({
+    ok: true,
+    writable: Boolean(editor && entry !== undefined),
+    config: configSnapshot(config),
+    apiKeyRefs: await collectApiKeyRefs(ctx),
+  });
+}
+
+/**
+ * 把表单提交的 set/unset 合并到当前配置,先过 Config 校验;改动涉及上游地址或鉴权时
+ * 再真打一次额度接口,取不到数据就拒绝保存;留空的 apiKeyRef 以探测命中的引用写回。
+ */
+async function writeConfig(ctx, body, current) {
   const editor = ctx.get("configEditor");
   const entry = ctx.fiber?.entry;
   if (!editor || typeof editor.edit !== "function" || entry === undefined) {
@@ -457,67 +408,32 @@ async function writeConfig(ctx, body) {
     (Array.isArray(body?.unset) ? body.unset : []).filter((key) => CONFIG_KEYS.includes(key)),
   );
   if (body?.clearApiKey === true) unset.add("apiKey");
+  const compute = (base) => {
+    const merged = { ...(base && typeof base === "object" ? base : {}) };
+    for (const key of unset) delete merged[key];
+    Object.assign(merged, patch);
+    // 先在本地过一遍 schema,非法值当场拒绝,不把错误留到 Loader 重载时才暴露
+    Config(merged);
+    return merged;
+  };
   let merged;
   try {
-    const saved = await editor.edit(entry, (current) => {
-      merged = { ...(current && typeof current === "object" ? current : {}) };
-      for (const key of unset) delete merged[key];
-      Object.assign(merged, patch);
-      // 先在本地过一遍 schema,非法值当场拒绝,不把错误留到 Loader 重载时才暴露
-      Config(merged);
+    // 探测用当前生效的完整配置算合并结果(含默认值),写入时才用补丁层的 current
+    const probed = compute(current);
+    if ([...Object.keys(patch), ...unset].some((key) => PROBE_KEYS.has(key))) {
+      const probe = await probeQuota(ctx, probed);
+      if (!probe.ok) return json({ ok: false, error: probe.error }, 400);
+      const refEmpty = typeof probed.apiKeyRef !== "string" || probed.apiKeyRef.trim() === "";
+      if (probe.ref && refEmpty) patch.apiKeyRef = probe.ref;
+    }
+    const saved = await editor.edit(entry, (row) => {
+      merged = compute(row);
       return merged;
     });
     return json({ ok: true, config: configSnapshot(saved ?? merged) });
   } catch (error) {
     return json({ ok: false, error: errorMessage(error) }, 400);
   }
-}
-
-function pnpmCandidates() {
-  const list = [];
-  if (process.env.PNPM_PATH) list.push([process.execPath, process.env.PNPM_PATH]);
-  list.push([
-    process.execPath,
-    path.join(os.homedir(), ".dsh", "dsh-runtimes", "dsh-primary-runtime", "dependencies", "pnpm", "bin", "pnpm.mjs"),
-  ]);
-  // PATH 回退:Windows 下 pnpm 是 .cmd,execFile 不经 shell 跑不了,用 shell 转发
-  list.push(["pnpm", { shell: true }]);
-  return list;
-}
-
-let updateInflight = null;
-
-async function runSelfUpdate() {
-  let dir;
-  try {
-    dir = profileDir();
-  } catch (error) {
-    return json({ ok: false, error: String(error.message || error) }, 500);
-  }
-  const before = runningVersion();
-  const args = ["update", NPM_PACKAGE, "--latest", "--config.minimum-release-age=0"];
-  let lastError = "no pnpm candidate worked";
-  for (const candidate of pnpmCandidates()) {
-    const [cmd, ...rest] = candidate;
-    const cmdArgs = rest.filter((a) => typeof a === "string");
-    const opts = { cwd: dir, timeout: UPDATE_TIMEOUT_MS, windowsHide: true, ...rest.find((a) => a && typeof a === "object") };
-    try {
-      await run(cmd, [...cmdArgs, ...args], opts);
-      const pkgFile = path.join(dir, "node_modules", NPM_PACKAGE, "package.json");
-      const version = JSON.parse(await fs.readFile(pkgFile, "utf8")).version;
-      versionCache = null; // 装完后让下一次版本查询重新确认
-      return json({
-        ok: true,
-        version,
-        runningVersion: before,
-        // null = 无法判定(读不到自身版本);客户端此时保持原行为
-        restartRequired: before ? version !== before : null,
-      });
-    } catch (error) {
-      lastError = String(error?.message || error);
-    }
-  }
-  return json({ ok: false, error: lastError }, 500);
 }
 
 /** Host 插件:注册经过鉴权的 /api/glm-quota* 精确 Fetch 路由。 */
@@ -536,31 +452,6 @@ export function apply(ctx, config) {
     },
   });
 
-  const disposeVersion = connection.fetch.register({
-    path: "/api/glm-quota/version",
-    methods: ["GET"],
-    requestBody: "buffered",
-    fetch: async () => json(await latestVersion(config)),
-  });
-
-  // 自更新:POST /api/glm-quota/update 在 profile 目录执行 pnpm 升级本包,
-  // 返回安装到的新版本与运行中版本。前端资源刷新页面即可生效;Host 半部的
-  // 变更仍需重启 DSH(由 restartRequired 告知客户端)。pnpm 解析顺序:
-  // 环境变量 → DSH 桌面运行时内置 → PATH。
-  const disposeUpdate = connection.fetch.register({
-    path: "/api/glm-quota/update",
-    methods: ["POST"],
-    requestBody: "buffered",
-    fetch: async () => {
-      if (config?.enableSelfUpdate === false) {
-        return json({ ok: false, error: "self-update disabled by config (enableSelfUpdate: false)" }, 403);
-      }
-      if (updateInflight) return json({ ok: false, error: "update already in progress" }, 409);
-      updateInflight = runSelfUpdate().finally(() => { updateInflight = null; });
-      return updateInflight;
-    },
-  });
-
   // 配置读写:插件页「配置」按钮打开的表单经这条路由维护 entry config。GET 不回显
   // apiKey;POST 以 set/unset 描述改动,合并后先过 Config 校验再交给 configEditor 写回
   // profile 补丁层,保存后本插件随之重载。
@@ -570,8 +461,8 @@ export function apply(ctx, config) {
     requestBody: "buffered",
     fetch: async (request) => {
       if (request.method !== "POST") return readConfig(ctx, config);
-      return writeConfig(ctx, await request.json().catch(() => null));
+      return writeConfig(ctx, await request.json().catch(() => null), config);
     },
   });
-  return [dispose, disposeVersion, disposeUpdate, disposeConfig];
+  return [dispose, disposeConfig];
 }

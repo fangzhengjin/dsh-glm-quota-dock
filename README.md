@@ -30,7 +30,7 @@ A lightweight DeepSeek Harness plugin that shows your GLM Coding Plan quota as a
 - **仅在 GLM 会话显示**:通过会话的模型选择投影判断,只有当前会话的 provider id 属于已知 Coding Plan 路由(`zai`、含 `coding` 的 id,或 `zhipu`/`bigmodel` 等)且使用 `glm-*` 模型时才渲染;非 GLM 会话完全零请求。注意模型选择投影不含 baseURL,同一 id 指向纯 API 计费端点时无法自动区分
 - **点击详情**:双列卡片式面板 —— 每个窗口一张卡片(标题 + 大号百分比 + 右侧重置时刻 + 5px 粗进度条,正常态按卡片着色),绝对用量(如工具调用 7/100)与各模型明细折叠进卡片悬浮提示;24 小时用量卡**默认折叠**(只显示标题与 24h 总 token,点击头部展开小时级 token sparkline、按模型明细与调用次数;展开状态会话内记忆,刷新/新会话回到默认折叠),另有档位徽标(悬浮看套餐版本说明)、一键打开官方用量页、手动强制刷新
 - **空闲降频**:页面可见但 5 分钟无操作时自动降为 5 分钟一轮,恢复操作立即刷新;最小化/切走完全停止
-- **插件版本与一键更新**:面板页脚显示插件版本号(灰色小字,与套餐档位无关);每小时静默检查一次新版本(由 Host 经 pnpm 同源的 registry 查询,镜像/代理与安装一致;失败不打扰),有更新时出现「可更新」绿色药丸,点击弹出确认气泡,确认后由 Host 端执行 pnpm 自更新并自动刷新页面;若 Host 半部也随升级变更,页脚会提示「宿主待重启」(重启 DSH 后生效),反之页面落后于 Host 时提示「页面待刷新」;插件配置 `enableSelfUpdate: false` 可关闭自更新入口
+- **插件版本**:面板页脚显示插件版本号(灰色小字,与套餐档位无关)
 - **套餐版本自适应**:V1(5h + 月度)、V2(含周窗口)、新版积分制均按响应字段自动识别展示;**个人版 `unit 6` 按周窗口显示,团队版 CREDIT 的 `unit 6` 保持通用标签**(月/滚动周语义随档位变化,不硬编码);**积分窗口也会出现在 pill 里**(积分制用户不再只看到「GLM ·」),未知形状回退到「额度」段而不是空段
 - **密钥不出本机**:API Key 只在 Host 进程内解析与使用,浏览器仅拿到聚合后的百分比;路由挂在 DSH `/api` 信任栅栏与浏览器鉴权之后
 
@@ -87,8 +87,8 @@ dsh plugin --profile <你的profile> add <克隆目录的绝对路径>
 ## 配置
 
 推荐直接在**插件页**点本插件行的「配置」按钮维护:上方是通用项(API 站点三选一、
-凭据引用名、自更新开关),下方切换「个人版 / 团队版」填写差异字段(团队版为组织 ID
-与项目 ID),「高级」里是内联 API Key、registry 与最小请求间隔。保存即写入 profile
+凭据引用名),下方切换「个人版 / 团队版」填写差异字段(团队版为组织 ID
+与项目 ID),「高级」里是内联 API Key 与最小请求间隔。保存即写入 profile
 补丁层并自动重载插件。
 
 也可以手改安装时生成的 Cordis entry 的 `config`(改完重启),字段如下:
@@ -96,12 +96,11 @@ dsh plugin --profile <你的profile> add <克隆目录的绝对路径>
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `endpoint` | `https://open.bigmodel.cn` | 全球站用户改为 `https://api.z.ai` |
-| `minIntervalSec` | `60` | 上游最小请求间隔(秒),下限 30 |
-| `apiKeyRef` | `ZAI_CODING_CN_API_KEY` → `ZAI_API_KEY` | 凭据引用名(与模型页写入的引用一致;留空时按顺序尝试两个默认引用) |
-| `apiKey` | 无 | 直接内联 key(不推荐,优先用凭据引用) |
-| `organizationId` | 无 | 团队版 Coding Plan 的组织 ID(`org-` 开头);与 `projectId` 同时配置即启用团队模式 |
+| `minIntervalSec` | `60` | 上游最小请求间隔（秒），下限 30 |
+| `apiKeyRef` | 保存时自动选定 | 凭据引用名，与模型页里 GLM 供应商的一致。留空则保存时依次测试 `ZAI_CODING_CN_API_KEY`、`ZAI_API_KEY` 和模型页里 API 地址属于当前站点的引用，采用第一个能调通的并写回，之后按显式引用使用，全部失败则拒绝保存 |
+| `apiKey` | 无 | 直接内联 key（不推荐，优先用凭据引用名） |
+| `organizationId` | 无 | 团队版 Coding Plan 的组织 ID（`org-` 开头），与 `projectId` 同时配置即启用团队模式 |
 | `projectId` | 无 | 团队版 Coding Plan 的项目 ID(`proj_` 开头) |
-| `registry` | 读 npm 配置,缺省 `https://registry.npmjs.org` | 「可更新」检查用的 registry,应指向与 pnpm 安装一致的源 |
 
 ### 团队版 Coding Plan
 
@@ -168,9 +167,7 @@ Host 半部调用官方监控端点(裸 key 鉴权,与官方 glm-plan-usage 一�
         ▼
 注册认证路由(DSH /api 信任栅栏 + 浏览器签名 cookie):
   GET  /api/glm-quota          聚合额度
-  GET  /api/glm-quota/version  最新版本(经 pnpm,registry/代理与安装同源)
-  POST /api/glm-quota/update   一键自更新
-        │
+         │
         ▼
 Client 半部:同源 fetch,60s 轮询(空闲降频,Host 下发周期),渲染 pill 与详情面板
 ```
